@@ -62,7 +62,26 @@ def edit(path, pairs, required=True):
 # ---------------------------------------------------------------------
 # 1) Gradle: package id, version name, signing key
 # ---------------------------------------------------------------------
+def patch_mirrors():
+    # Maven Central often answers GitHub's build servers with "429 Too Many
+    # Requests". Ask Google's copy of Maven Central first (same files), and
+    # keep the original as a fallback.
+    path = os.path.join(ROOT, "build.gradle")
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    mirror = "maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }"
+    if mirror not in text:
+        n = text.count("mavenCentral()")
+        if n == 0:
+            sys.exit("[windroid] ERROR: mavenCentral() not found in build.gradle")
+        text = text.replace("mavenCentral()", "google()\n        " + mirror + "\n        mavenCentral()")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    log("build.gradle: Google's Maven Central mirror first (fewer 429 errors)")
+
+
 def patch_gradle():
+    patch_mirrors()
     path = os.path.join(ROOT, "app", "build.gradle")
     with open(path, encoding="utf-8") as f:
         text = f.read()
