@@ -930,6 +930,8 @@ public abstract class WindroidDebugLogs {
             if (container != null) {
                 writer.write("Container: " + container.getName() + "\n");
                 writer.write("Graphics: " + container.getGraphicsDriver() + " | DX: " + container.getDXWrapper() + " | Screen: " + container.getScreenSize() + "\n");
+                String extraDxvk = container.getExtra("windroidDxvkOptions", "").trim();
+                if (!extraDxvk.isEmpty()) writer.write("Extra DXVK options: " + extraDxvk.replace("\n", " ; ") + "\n");
             }
             writer.write("----------------------------------------\n");
         }
@@ -1175,6 +1177,10 @@ public abstract class WindroidDebugLogs {
     private static String hints(String content) {
         String lower = content.toLowerCase(Locale.ENGLISH);
         StringBuilder sb = new StringBuilder();
+        if (lower.contains("unhandled page fault") && lower.contains("disabling 3d support") && !lower.contains("[dxvk"))
+            sb.append("\u2192 The game crashed before using DirectX 8/9 - probably an old DirectDraw (2D) game.\n   Set DX Wrapper = CNC DDraw for it (Gaming + adds such games with CNC DDraw by itself).\n");
+        if (java.util.regex.Pattern.compile("init_peb starting .*\\\\0[0-9a-f]{3}").matcher(lower).find())
+            sb.append("\u2192 The game folder has Arabic (non-English) letters. Old games can't read such folders\n   and close at start. Rename the folders with English letters (e.g. D:\\Games\\GTA).\n");
         if (lower.contains("app stopped"))
             sb.append("\u2192 Windroid Gaming itself crashed (not the game). Copy this log and send it to the developer.\n");
         if (lower.contains("dll syswow64:") && lower.contains("dx: dxvk") && lower.contains("d3d9=wine"))
@@ -2035,6 +2041,10 @@ def patch_ui_identity():
         ('<item name="popupMenuBackground">@drawable/content_dialog_background_dark</item>',
          '<item name="popupMenuBackground">@drawable/windroid_popup_dark</item>'),
     ])
+    edit(os.path.join(java, "ContainerDetailFragment.java"), [(
+        'registryEditor.getStringValue("Software\\\\Wine\\\\DirectInput", "MouseWarpOverride", "disable")',
+        'registryEditor.getStringValue("Software\\\\Wine\\\\DirectInput", "MouseWarpOverride", "force")',
+    )])
     log("app look: Games / Computers, gamepad + computer icons, black dark theme")
 
 
@@ -2234,6 +2244,9 @@ public abstract class WindroidGaming {
                 }
             }
 
+            // which DirectX the game uses decides the best DX wrapper for it
+            String wrapper = pickWrapper(exe);
+
             // Winlator shortcut ("Games" list + this screen)
             String desktop = "[Desktop Entry]\n" +
                 "Name=" + name + "\n" +
@@ -2242,7 +2255,8 @@ public abstract class WindroidGaming {
                 "StartupNotify=true\n" +
                 "Path=" + dosDir + "\n" +
                 (icon != null ? "Icon=" + iconName + "\n" : "") +
-                "StartupWMClass=" + exe.getName().toLowerCase(Locale.ENGLISH) + "\n";
+                "StartupWMClass=" + exe.getName().toLowerCase(Locale.ENGLISH) + "\n" +
+                (wrapper != null ? "\n[Extra Data]\ndxwrapper=" + wrapper + "\n" : "");
             FileUtils.writeString(new File(desktopDir, name + ".desktop"), desktop);
 
             // Windows shortcut (icon on the Windows desktop)
@@ -2251,12 +2265,83 @@ public abstract class WindroidGaming {
                     out.write(WindroidDesktop.link(dosPath, dosDir, "", dosPath, 0));
                 }
             }
-            AppUtils.showToast(activity, name + " added");
+            if (!dosPath.matches("\\A\\p{ASCII}*\\z")) {
+                new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Folder name in Arabic")
+                    .setMessage(name + " was added, but its folder has non-English letters:\n\n" + dosPath +
+                        "\n\nOld games can't read such folders and close at start. Rename the folder(s) with English letters (for example D:\\Games\\" + name + ") and add the game again.")
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+            }
+            else AppUtils.showToast(activity, name + " added" + (wrapper != null ? " (old DirectDraw game: CNC DDraw)" : ""));
         }
         catch (Exception e) {
             AppUtils.showToast(activity, "Could not add the game: " + e.getMessage());
         }
         show(activity, container);
+    }
+
+    // ------------------------------------------------------------- DX wrapper per game
+    // Old 2D games (DirectDraw only, e.g. Feeding Frenzy) crash with Wine's own
+    // DirectDraw on Mali: they get CNC DDraw. DirectX 8/9/11 games keep the
+    // computer's setting (DXVK).
+    private static String pickWrapper(File exe) {
+        java.util.Set<String> dlls = importedDlls(exe);
+        if (!dlls.contains("ddraw.dll")) return null;
+        for (String dll : new String[]{"d3d8.dll", "d3d9.dll", "d3d10.dll", "d3d11.dll", "dxgi.dll", "opengl32.dll", "d3dim.dll", "d3dim700.dll"}) {
+            if (dlls.contains(dll)) return null;
+        }
+        return "cnc-ddraw";
+    }
+
+    // names of the DLLs listed in the .exe import table
+    public static java.util.Set<String> importedDlls(File exe) {
+        java.util.HashSet<String> result = new java.util.HashSet<>();
+        try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(exe, "r")) {
+            int peOffset = readInt(file, 0x3c);
+            if (readInt(file, peOffset) != 0x4550) return result;
+            int sectionCount = readShort(file, peOffset + 6);
+            int optionalSize = readShort(file, peOffset + 20);
+            int optional = peOffset + 24;
+            int magic = readShort(file, optional);
+            int importRva = readInt(file, optional + (magic == 0x20b ? 120 : 104));
+            if (importRva == 0) return result;
+            int sections = optional + optionalSize;
+            int[][] table = new int[sectionCount][];
+            for (int i = 0; i < sectionCount; i++) {
+                int at = sections + i * 40;
+                table[i] = new int[]{readInt(file, at + 12), Math.max(readInt(file, at + 8), readInt(file, at + 16)), readInt(file, at + 20)};
+            }
+            long descriptor = rvaToOffset(table, importRva);
+            for (int i = 0; descriptor > 0 && i < 256; i++, descriptor += 20) {
+                int nameRva = readInt(file, descriptor + 12);
+                if (nameRva == 0) break;
+                long nameOffset = rvaToOffset(table, nameRva);
+                if (nameOffset <= 0) continue;
+                StringBuilder name = new StringBuilder();
+                file.seek(nameOffset);
+                for (int c; (c = file.read()) > 0 && name.length() < 64; ) name.append((char)c);
+                result.add(name.toString().toLowerCase(Locale.ENGLISH));
+            }
+        }
+        catch (Exception e) {}
+        return result;
+    }
+
+    private static long rvaToOffset(int[][] sections, int rva) {
+        for (int[] s : sections) if (rva >= s[0] && rva < s[0] + s[1]) return (long)rva - s[0] + s[2];
+        return -1;
+    }
+
+    private static int readInt(java.io.RandomAccessFile file, long at) throws java.io.IOException {
+        file.seek(at);
+        int b0 = file.read(), b1 = file.read(), b2 = file.read(), b3 = file.read();
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
+    private static int readShort(java.io.RandomAccessFile file, long at) throws java.io.IOException {
+        file.seek(at);
+        return file.read() | (file.read() << 8);
     }
 
     // ------------------------------------------------------------- tile
@@ -2505,6 +2590,62 @@ def patch_controls_button():
 
 
 # ---------------------------------------------------------------------
+# 19) "Extra DXVK options" box in the computer settings: lines written at
+#     the top of dxvk.conf (e.g. d3d9.floatEmulation = True), so DXVK fixes
+#     can be tried without a new build
+# ---------------------------------------------------------------------
+def patch_dxvk_options():
+    java = os.path.join(MAIN, "java", "com", "winlator")
+    edit(os.path.join(MAIN, "res", "layout", "container_detail_fragment.xml"), [(
+        '                            android:entries="@array/windroid_file_manager_entries" />\n',
+        '                            android:entries="@array/windroid_file_manager_entries" />\n\n'
+        '                        <TextView\n'
+        '                            android:layout_width="wrap_content"\n'
+        '                            android:layout_height="wrap_content"\n'
+        '                            android:layout_marginTop="8dp"\n'
+        '                            android:text="Extra DXVK options (one per line)" />\n\n'
+        '                        <EditText\n'
+        '                            android:id="@+id/ETWindroidDxvkOptions"\n'
+        '                            android:layout_width="match_parent"\n'
+        '                            android:layout_height="wrap_content"\n'
+        '                            android:minLines="2"\n'
+        '                            android:gravity="top|left"\n'
+        '                            android:inputType="textMultiLine|textNoSuggestions"\n'
+        '                            android:textSize="13sp"\n'
+        '                            android:hint="d3d9.floatEmulation = True" />\n',
+    )])
+    edit(os.path.join(java, "ContainerDetailFragment.java"), [
+        ("        final ImagePickerView ipvDesktopBackgroundImage = view.findViewById(R.id.IPVDesktopBackgroundImage);\n",
+         "        ((android.widget.EditText)view.findViewById(R.id.ETWindroidDxvkOptions)).setText(isEditMode() ? container.getExtra(\"windroidDxvkOptions\", \"\") : \"\");\n"
+         "        final ImagePickerView ipvDesktopBackgroundImage = view.findViewById(R.id.IPVDesktopBackgroundImage);\n"),
+        ("                final String windroidFileManager = ",
+         "                final String windroidDxvkOptions = ((android.widget.EditText)view.findViewById(R.id.ETWindroidDxvkOptions)).getText().toString().trim();\n"
+         "                final String windroidFileManager = "),
+        ("                    container.putExtra(\"windroidFileManager\", windroidFileManager);\n                    container.saveData();\n",
+         "                    container.putExtra(\"windroidFileManager\", windroidFileManager);\n"
+         "                    container.putExtra(\"windroidDxvkOptions\", windroidDxvkOptions);\n"
+         "                    container.saveData();\n"),
+        ("                            container.putExtra(\"windroidFileManager\", windroidFileManager);\n",
+         "                            container.putExtra(\"windroidFileManager\", windroidFileManager);\n"
+         "                            container.putExtra(\"windroidDxvkOptions\", windroidDxvkOptions);\n"),
+    ])
+    edit(os.path.join(java, "XServerDisplayActivity.java"), [(
+        "                DXVKConfigDialog.setEnvVars(this, dxwrapperConfig, envVars);\n",
+        "                DXVKConfigDialog.setEnvVars(this, dxwrapperConfig, envVars);\n"
+        "                try {\n"
+        "                    String windroidOptions = container.getExtra(\"windroidDxvkOptions\", \"\").trim();\n"
+        "                    File windroidConf = new File(rootDir, RootFS.USER_CONFIG_PATH+\"/dxvk.conf\");\n"
+        "                    if (!windroidOptions.isEmpty() && windroidConf.isFile()) {\n"
+        "                        FileUtils.writeString(windroidConf, \"# Windroid: extra DXVK options\\n\" + windroidOptions + \"\\n\\n\" + FileUtils.readString(windroidConf));\n"
+        "                        envVars.put(\"DXVK_CONFIG_FILE\", RootFS.getDosUserConfigPath()+\"\\\\dxvk.conf\");\n"
+        "                    }\n"
+        "                }\n"
+        "                catch (Exception e) {}\n",
+    )])
+    log("computer settings: Extra DXVK options box")
+
+
+# ---------------------------------------------------------------------
 if __name__ == "__main__":
     patch_gradle()
     patch_names()
@@ -2525,4 +2666,5 @@ if __name__ == "__main__":
     patch_gaming_menu()
     patch_dxvk_logs()
     patch_controls_button()
+    patch_dxvk_options()
     log("done - Windroid Gaming is ready to build")
