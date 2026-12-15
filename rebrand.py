@@ -918,6 +918,9 @@ public abstract class WindroidDebugLogs {
             return (line) -> {};
         }
 
+        currentSession = file;
+        if (container != null) watchDxvkLogs(file, new File(container.getRootDir(), ".wine/drive_c/windroid_logs"));
+
         final boolean[] dllReportWritten = {false};
         return (line) -> {
             if (line == null) return;
@@ -949,6 +952,57 @@ public abstract class WindroidDebugLogs {
                 catch (IOException e) {}
             }
         };
+    }
+
+    // DXVK writes its messages to files (C:\\windroid_logs\\<game>_d3d9.log ...),
+    // because a Windows game has no console. Copy new lines into the session log.
+    private static volatile File currentSession = null;
+
+    private static void watchDxvkLogs(final File session, final File dir) {
+        dir.mkdirs();
+        File[] old = dir.listFiles();
+        if (old != null) for (File f : old) f.delete();
+        Thread thread = new Thread(() -> {
+            java.util.HashMap<String, Integer> done = new java.util.HashMap<>();
+            long end = System.currentTimeMillis() + 3 * 60 * 60 * 1000L;
+            while (currentSession == session && System.currentTimeMillis() < end) {
+                try {
+                    Thread.sleep(2000);
+                }
+                catch (InterruptedException e) {
+                    return;
+                }
+                File[] logs = dir.listFiles();
+                if (logs == null) continue;
+                for (File log : logs) {
+                    if (!log.getName().endsWith(".log")) continue;
+                    int skip = done.containsKey(log.getName()) ? done.get(log.getName()) : 0;
+                    int count = 0;
+                    StringBuilder sb = new StringBuilder();
+                    try (BufferedReader reader = new BufferedReader(new FileReader(log))) {
+                        String line;
+                        while ((line = reader.readLine()) != null) {
+                            if (count++ < skip || line.trim().isEmpty()) continue;
+                            sb.append("[dxvk ").append(log.getName().replace(".log", "")).append("] ").append(line.trim()).append("\n");
+                        }
+                    }
+                    catch (IOException e) {
+                        continue;
+                    }
+                    done.put(log.getName(), count);
+                    if (sb.length() == 0) continue;
+                    synchronized (session) {
+                        if (session.length() > MAX_SESSION_BYTES) continue;
+                        try (BufferedWriter writer = new BufferedWriter(new FileWriter(session, true))) {
+                            writer.write(sb.toString());
+                        }
+                        catch (IOException e) {}
+                    }
+                }
+            }
+        });
+        thread.setDaemon(true);
+        thread.start();
     }
 
     // which d3d8 / d3d9 / ddraw files the game will get: DXVK or Wine's own (WineD3D)
@@ -1106,7 +1160,7 @@ public abstract class WindroidDebugLogs {
             sb.append("\u2192 Windroid Gaming itself crashed (not the game). Copy this log and send it to the developer.\n");
         if (lower.contains("dll syswow64:") && lower.contains("dx: dxvk") && lower.contains("d3d9=wine"))
             sb.append("\u2192 DXVK is selected but d3d9.dll in syswow64 is still Wine's file - DXVK was not installed into the computer.\n");
-        if (lower.contains("dx: dxvk") && lower.contains("wined3d_dll_init"))
+        if (lower.contains("dx: dxvk") && lower.contains("using the opengl renderer"))
             sb.append("\u2192 DXVK is selected, but the game used WineD3D (OpenGL) instead.\n   Check the game folder for its own d3d8.dll / d3d9.dll / ddraw.dll and rename them,\n   or the phone's Vulkan could not start DXVK.\n");
         if (lower.contains("glvertexattribdivisor"))
             sb.append("\u2192 The OpenGL path can't draw this game (instancing is missing). Use DX Wrapper: DXVK.\n");
@@ -1912,10 +1966,10 @@ COMPUTER_PATH = ("M21,2H3C1.9,2 1,2.9 1,4v12c0,1.1 0.9,2 2,2h7v2H8v2h8v-2h-2v-2h
                  "M21,16H3V4h18V16z")
 
 
-def _vector(path_data):
+def _vector(path_data, size=64):
     return ('<?xml version="1.0" encoding="utf-8"?>\n'
             '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
-            '    android:width="64dp" android:height="64dp"\n'
+            f'    android:width="{size}dp" android:height="{size}dp"\n'
             '    android:viewportWidth="24" android:viewportHeight="24">\n'
             f'    <path android:fillColor="#FF000000" android:pathData="{path_data}" />\n'
             '</vector>\n')
@@ -1925,13 +1979,13 @@ def patch_ui_identity():
     res = os.path.join(MAIN, "res")
     java = os.path.join(MAIN, "java", "com", "winlator")
     # icons: PNGs are replaced by vector drawables with the same name
-    for name, path_data in (("icon_shortcut", GAMEPAD_PATH), ("icon_container", COMPUTER_PATH)):
+    for name, path_data, size in (("icon_shortcut", GAMEPAD_PATH, 27), ("icon_container", COMPUTER_PATH, 64)):
         for d in os.listdir(res):
             png = os.path.join(res, d, name + ".png")
             if d.startswith("drawable") and os.path.isfile(png):
                 os.remove(png)
         with open(os.path.join(res, "drawable", name + ".xml"), "w", encoding="utf-8") as f:
-            f.write(_vector(path_data))
+            f.write(_vector(path_data, size))
 
     # words (English; the other languages keep their own words)
     edit(os.path.join(res, "values", "strings.xml"), [
@@ -1958,6 +2012,7 @@ def patch_ui_identity():
     edit(os.path.join(res, "values", "styles.xml"), [
         ('<item name="colorPrimarySurface">#1b1e21</item>', '<item name="colorPrimarySurface">#000000</item>'),
         ('<item name="colorSecondarySurface">#2d3238</item>', '<item name="colorSecondarySurface">#0d0f11</item>'),
+        ('<item name="colorPrimary">#505963</item>', '<item name="colorPrimary">#1c1f24</item>'),
         ('<item name="popupMenuBackground">@drawable/content_dialog_background_dark</item>',
          '<item name="popupMenuBackground">@drawable/windroid_popup_dark</item>'),
     ])
@@ -2272,10 +2327,162 @@ def patch_dxvk_logs():
         '        if (!enableWineDebug && preferences.getBoolean(com.winlator.core.WindroidDebugLogs.PREF_KEY, false)) envVars.put("WINEDEBUG", "err+all,fixme-all");\n'
         '        if (preferences.getBoolean(com.winlator.core.WindroidDebugLogs.PREF_KEY, false)) {\n'
         '            envVars.put("DXVK_LOG_LEVEL", "info");\n'
-        '            envVars.put("DXVK_LOG_PATH", "none");\n'
+        '            envVars.put("DXVK_LOG_PATH", "C:/windroid_logs");\n'
         '        }\n',
     )])
     log("debug logs: DXVK messages on")
+
+
+# ---------------------------------------------------------------------
+# 18) "Controls" button with every on-screen gamepad: change what any
+#     button does while playing (mouse first, then keys)
+# ---------------------------------------------------------------------
+CONTROLS_JAVA = r'''package com.winlator.core;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+
+import com.winlator.inputcontrols.Binding;
+import com.winlator.inputcontrols.ControlElement;
+import com.winlator.inputcontrols.ControlsProfile;
+import com.winlator.widget.InputControlsView;
+
+import java.util.ArrayList;
+import java.util.List;
+
+// =====================================================================
+//  Windroid Gaming - "Controls" button
+//  Shown with every on-screen gamepad. Tap it, pick one of the gamepad's
+//  buttons, then pick what it does: mouse first (1 = left click,
+//  2 = wheel click, 3 = right click, wheel up / down), then every key.
+//  The change is saved into the gamepad profile right away.
+// =====================================================================
+public abstract class WindroidControls {
+    public static void attach(final Activity activity, FrameLayout rootView, final InputControlsView inputControlsView) {
+        final float density = activity.getResources().getDisplayMetrics().density;
+        final TextView button = new TextView(activity);
+        button.setText("🎮 Controls");
+        button.setTextColor(Color.WHITE);
+        button.setTextSize(12);
+        button.setPadding(dp(10, density), dp(4, density), dp(10, density), dp(4, density));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0x992a4bb5);
+        bg.setCornerRadius(dp(12, density));
+        button.setBackground(bg);
+        button.setVisibility(View.GONE);
+        button.setOnClickListener((v) -> chooseButton(activity, inputControlsView));
+
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        params.topMargin = dp(4, density);
+        rootView.addView(button, params);
+
+        // visible only while a gamepad is on the screen
+        final Handler handler = new Handler(Looper.getMainLooper());
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (activity.isFinishing()) return;
+                boolean visible = inputControlsView.getProfile() != null && inputControlsView.isShowTouchscreenControls() && inputControlsView.getVisibility() == View.VISIBLE;
+                button.setVisibility(visible ? View.VISIBLE : View.GONE);
+                if (visible) button.bringToFront();
+                handler.postDelayed(this, 1000);
+            }
+        });
+    }
+
+    // step 1: which button of the gamepad
+    private static void chooseButton(final Activity activity, final InputControlsView inputControlsView) {
+        final ControlsProfile profile = inputControlsView.getProfile();
+        if (profile == null) return;
+        final List<ControlElement> buttons = new ArrayList<>();
+        ArrayList<String> labels = new ArrayList<>();
+        for (ControlElement element : profile.getElements()) {
+            if (element.getType() != ControlElement.Type.BUTTON) continue;
+            buttons.add(element);
+            Binding binding = element.getBindingAt(0);
+            String name = element.getText() != null && !element.getText().isEmpty() ? element.getText() : binding.toString();
+            labels.add(name + "   →   " + describe(binding));
+        }
+        if (buttons.isEmpty()) {
+            AppUtils.showToast(activity, "This gamepad has no buttons to change");
+            return;
+        }
+        new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Controls - pick a button")
+            .setItems(labels.toArray(new String[0]), (d, which) -> chooseAction(activity, inputControlsView, profile, buttons.get(which)))
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
+    }
+
+    // step 2: what the button does (mouse first, then keys)
+    private static void chooseAction(final Activity activity, final InputControlsView inputControlsView, final ControlsProfile profile, final ControlElement element) {
+        final List<Binding> actions = new ArrayList<>();
+        actions.add(Binding.MOUSE_LEFT_BUTTON);
+        actions.add(Binding.MOUSE_MIDDLE_BUTTON);
+        actions.add(Binding.MOUSE_RIGHT_BUTTON);
+        actions.add(Binding.MOUSE_SCROLL_UP);
+        actions.add(Binding.MOUSE_SCROLL_DOWN);
+        for (Binding binding : Binding.values()) {
+            if (binding == Binding.NONE || binding.isMouse() || binding.name().startsWith("GAMEPAD_")) continue;
+            actions.add(binding);
+        }
+        for (Binding binding : Binding.values()) if (binding.name().startsWith("GAMEPAD_")) actions.add(binding);
+        actions.add(Binding.NONE);
+
+        String[] labels = new String[actions.size()];
+        for (int i = 0; i < labels.length; i++) labels[i] = (i + 1) + "   " + describe(actions.get(i));
+
+        String name = element.getText() != null && !element.getText().isEmpty() ? element.getText() : element.getBindingAt(0).toString();
+        new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Button " + name + " does...")
+            .setItems(labels, (d, which) -> {
+                element.setBindingAt(0, actions.get(which));
+                profile.save();
+                inputControlsView.invalidate();
+                AppUtils.showToast(activity, name + " = " + describe(actions.get(which)));
+            })
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
+    }
+
+    private static String describe(Binding binding) {
+        switch (binding) {
+            case MOUSE_LEFT_BUTTON: return "Mouse: left click";
+            case MOUSE_MIDDLE_BUTTON: return "Mouse: wheel click";
+            case MOUSE_RIGHT_BUTTON: return "Mouse: right click";
+            case MOUSE_SCROLL_UP: return "Mouse: wheel up";
+            case MOUSE_SCROLL_DOWN: return "Mouse: wheel down";
+            case NONE: return "Nothing";
+            default:
+                return (binding.name().startsWith("GAMEPAD_") ? "Gamepad: " : "Key: ") + binding.toString();
+        }
+    }
+
+    private static int dp(int value, float density) {
+        return Math.round(value * density);
+    }
+}
+'''
+
+
+def patch_controls_button():
+    java = os.path.join(MAIN, "java", "com", "winlator")
+    with open(os.path.join(java, "core", "WindroidControls.java"), "w", encoding="utf-8") as f:
+        f.write(CONTROLS_JAVA)
+    edit(os.path.join(java, "XServerDisplayActivity.java"), [(
+        "            com.winlator.core.WindroidTaskbar.attach(",
+        "            com.winlator.core.WindroidControls.attach(this, rootView, inputControlsView);\n"
+        "            com.winlator.core.WindroidTaskbar.attach(",
+    )])
+    log("Controls button on every on-screen gamepad")
 
 
 # ---------------------------------------------------------------------
@@ -2298,4 +2505,5 @@ if __name__ == "__main__":
     patch_ui_identity()
     patch_gaming_menu()
     patch_dxvk_logs()
+    patch_controls_button()
     log("done - Windroid Gaming is ready to build")
