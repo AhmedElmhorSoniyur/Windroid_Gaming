@@ -94,6 +94,11 @@ def patch_gradle():
         "            keyPassword 'windroid'\n"
         "        }\n"
         "    }\n"
+        "    // Winlator 11.0 ships its prebuilt .so files in jniLibs AND links them as CMake\n"
+        "    // IMPORTED targets, so Gradle finds every one twice: keep the first copy.\n"
+        "    packagingOptions {\n"
+        "        pickFirst 'lib/**/*.so'\n"
+        "    }\n"
     )
     if "android {\n" not in text:
         sys.exit("[windroid] ERROR: 'android {' block not found in app/build.gradle")
