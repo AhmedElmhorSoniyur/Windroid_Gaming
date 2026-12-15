@@ -1,0 +1,64 @@
+name: Build Windroid Gaming APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  WINLATOR_REPO: https://github.com/brunodev85/winlator-app
+  WINLATOR_11_0: 4552a1efd9aa728b4aa39d9ffe8b2eaa10ce012c
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Get the Windroid files (rebrand.py, icon, key)
+        uses: actions/checkout@v4
+
+      - name: Get Winlator 11.0 (the base)
+        run: |
+          git init -q base
+          cd base
+          git fetch -q --depth 1 "$WINLATOR_REPO" "$WINLATOR_11_0"
+          git checkout -q FETCH_HEAD
+          grep -n "versionName" app/build.gradle
+
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android NDK and CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;24.0.8215888" "cmake;3.22.1" "platforms;android-34"
+
+      - name: Install tools for the rebrand step
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y zstd python3-pil fonts-dejavu-core
+
+      - name: Apply Windroid Gaming (name, icon, paths, look, tools)
+        run: python3 rebrand.py base
+
+      - name: Build the APK
+        working-directory: base
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Rename the APK
+        run: |
+          mkdir -p out
+          cp base/app/build/outputs/apk/debug/*.apk "out/Windroid-Gaming-11.0-${{ github.run_number }}.apk"
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windroid-Gaming-11.0-${{ github.run_number }}
+          path: out/*.apk
+          retention-days: 30
