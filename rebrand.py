@@ -404,6 +404,26 @@ def patch_gamepad_profile():
         json.dump(profile, f, ensure_ascii=False)
     log(f"gamepad profile 'PC' added ({os.path.relpath(path, ROOT)})")
 
+    # "GTA Vice City": Winlator's FPS layout, but R = next weapon and
+    # E = previous weapon (the game changes weapons with the mouse wheel)
+    profiles = os.path.join(MAIN, "assets", "inputcontrols", "profiles")
+    with open(os.path.join(profiles, "controls-4.icp"), encoding="utf-8") as f:
+        gta = json.load(f)
+    swaps = {"KEY_R": ("MOUSE_SCROLL_DOWN", "R"), "KEY_E": ("MOUSE_SCROLL_UP", "E")}
+    done = 0
+    for element in gta["elements"]:
+        if element.get("type") == "BUTTON" and element["bindings"][0] in swaps:
+            binding, label = swaps[element["bindings"][0]]
+            element["bindings"][0] = binding
+            element["text"] = label
+            done += 1
+    if done != 2:
+        sys.exit("[windroid] ERROR: R / E buttons not found in the FPS profile")
+    gta["id"], gta["name"] = PC_PROFILE_ID + 1, "GTA Vice City"
+    with open(os.path.join(profiles, f"controls-{PC_PROFILE_ID + 1}.icp"), "w", encoding="utf-8") as f:
+        json.dump(gta, f, ensure_ascii=False)
+    log("gamepad profile 'GTA Vice City' added (R = next weapon, E = previous weapon)")
+
     # Upstream only refreshes profiles that already exist on the phone.
     # Also copy profiles that are new in the APK (like "PC").
     edit(os.path.join(MAIN, "java", "com", "winlator", "inputcontrols", "InputControlsManager.java"), [(
