@@ -861,7 +861,7 @@ public abstract class WindroidDebugLogs {
     public static final String PREF_KEY = "windroid_debug_logs";
     private static final int MAX_SESSIONS = 30;
     private static final long MAX_SESSION_BYTES = 2 * 1024 * 1024;
-    private static final String[] ERROR_MARKERS = {"err:", "error", "exception", "fatal", "failed", "crash", "segfault", "sigsegv", "unhandled", "not found", "cannot"};
+    private static final String[] ERROR_MARKERS = {"info:", "warn:", "err:", "error", "exception", "fatal", "failed", "crash", "segfault", "sigsegv", "unhandled", "not found", "cannot"};
 
     // ------------------------------------------------------------- folder
     public static File getDir(Context context) {
@@ -1061,6 +1061,7 @@ public abstract class WindroidDebugLogs {
 
     // ------------------------------------------------------------- summary
     private static final String[][] CATEGORIES = {
+        {"DXVK info (not errors)", "info:"},
         {"System (usually harmless)", "dll syswow64:", "dll system32:", "dll overrides:", "rpcss", "ole:", "nsi:", "shell:", "fixme:", "environ:init_peb", "wined3d_dll_init", "ntdll:", "winediag:", "explorer:", "setupapi",
             "libegl.so", "egl_init", "context_invalidate_state", "state_undefined", "forcing serialization", "device_notify_proc", "rpc handle", "apartment not initialised", "xio:", "context_dump_fbo_attachment", "glclientwaitsync"},
         {"Missing files / DLLs", "not found", "cannot open shared object", "could not load", "failed to load", "no such file", "import_dll", "missing", "unable to load"},
@@ -1117,7 +1118,7 @@ public abstract class WindroidDebugLogs {
             if (line.trim().isEmpty()) continue;
             int c = category(line);
             counts[c]++;
-            if (c != 0 && importantCount < 40) {
+            if (c > 1 && importantCount < 40) {   // 0 = DXVK info, 1 = usually harmless
                 important.append("\u2022 ").append(line).append("\n");
                 importantCount++;
             }
@@ -1688,6 +1689,10 @@ public abstract class WindroidDesktop {
     // Minimal Windows shortcut: header + LinkInfo (local path) + working dir,
     // arguments and icon location as Unicode strings.
     private static byte[] link(String target, String workingDir, String args, int iconIndex) {
+        return link(target, workingDir, args, SHELL32, iconIndex);
+    }
+
+    public static byte[] link(String target, String workingDir, String args, String iconLocation, int iconIndex) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         int flags = 0x02 | 0x10 | 0x40 | 0x80;   // link info, working dir, icon location, unicode
         if (!args.isEmpty()) flags |= 0x20;     // arguments
@@ -1731,7 +1736,7 @@ public abstract class WindroidDesktop {
 
         string(out, workingDir);
         if (!args.isEmpty()) string(out, args);
-        string(out, SHELL32);
+        string(out, iconLocation);
         int32(out, 0);                           // terminal block
         return out.toByteArray();
     }
@@ -1940,6 +1945,320 @@ def patch_ui_identity():
 
 
 # ---------------------------------------------------------------------
+# 16) Computer menu (the ⋮ button of a computer):
+#     Gaming (game icons, + to add a game) / Edit / Copy Container /
+#     Remove Container / Storage Info - icons in navy blue
+# ---------------------------------------------------------------------
+GAMING_JAVA = r'''package com.winlator.core;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.GridLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import com.winlator.XServerDisplayActivity;
+import com.winlator.container.Container;
+import com.winlator.container.Drive;
+import com.winlator.container.Shortcut;
+import com.winlator.win32.PEParser;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Locale;
+
+// =====================================================================
+//  Windroid Gaming - "Gaming" (computer menu, first item)
+//  The games of one computer as big icons, like a Windows desktop:
+//    +            pick a game .exe from the computer's drives
+//    tap icon     start the game
+//    hold icon    remove it
+//  Each game is saved as a normal Winlator shortcut (.desktop, so it is
+//  also in "Games") + a Windows shortcut (.lnk, so it is also on the
+//  Windows desktop) + the game's own icon taken from the .exe.
+// =====================================================================
+public abstract class WindroidGaming {
+    private static final int NAVY = 0xff2a4bb5;
+
+    public static void show(final Activity activity, final Container container) {
+        final float density = activity.getResources().getDisplayMetrics().density;
+        final AlertDialog[] dialog = {null};
+
+        GridLayout grid = new GridLayout(activity);
+        grid.setColumnCount(3);
+        int pad = dp(8, density);
+        grid.setPadding(pad, pad, pad, pad);
+
+        // "+" tile
+        grid.addView(tile(activity, null, "+", "Add game", density, (v) -> {
+            if (dialog[0] != null) dialog[0].dismiss();
+            pickExe(activity, container, null);
+        }, null));
+
+        for (final Shortcut shortcut : games(container)) {
+            grid.addView(tile(activity, shortcut.icon, null, shortcut.name, density, (v) -> {
+                if (dialog[0] != null) dialog[0].dismiss();
+                Intent intent = new Intent(activity, XServerDisplayActivity.class);
+                intent.putExtra("container_id", container.id);
+                intent.putExtra("shortcut_path", shortcut.file.getPath());
+                activity.startActivity(intent);
+            }, (v) -> {
+                new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(shortcut.name)
+                    .setMessage("Remove this game icon? (the game files stay)")
+                    .setPositiveButton("Remove", (d, w) -> {
+                        remove(shortcut);
+                        if (dialog[0] != null) dialog[0].dismiss();
+                        show(activity, container);
+                    })
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show();
+                return true;
+            }));
+        }
+
+        ScrollView scrollView = new ScrollView(activity);
+        scrollView.setBackgroundColor(Color.BLACK);
+        scrollView.addView(grid);
+
+        dialog[0] = new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Gaming - " + container.getName())
+            .setView(scrollView)
+            .setPositiveButton(android.R.string.ok, null)
+            .show();
+    }
+
+    // ------------------------------------------------------------- games list
+    private static ArrayList<Shortcut> games(Container container) {
+        ArrayList<Shortcut> list = new ArrayList<>();
+        File[] files = new File(container.getUserDir(), "Desktop").listFiles();
+        if (files == null) return list;
+        Arrays.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+        for (File file : files) {
+            if (!file.getName().endsWith(".desktop")) continue;
+            try {
+                Shortcut shortcut = new Shortcut(container, file);
+                if (shortcut.path != null && !shortcut.path.isEmpty()) list.add(shortcut);
+            }
+            catch (Exception e) {}
+        }
+        return list;
+    }
+
+    private static void remove(Shortcut shortcut) {
+        shortcut.file.delete();
+        shortcut.getLinkFile().delete();
+        if (shortcut.iconFile != null && shortcut.iconFile.getName().startsWith("windroid_")) shortcut.iconFile.delete();
+    }
+
+    // ------------------------------------------------------------- exe picker
+    private static void pickExe(final Activity activity, final Container container, final File dir) {
+        final ArrayList<String> labels = new ArrayList<>();
+        final ArrayList<File> targets = new ArrayList<>();
+
+        if (dir == null) {
+            labels.add("💽  C:  (Windows)");
+            targets.add(new File(container.getRootDir(), ".wine/drive_c"));
+            for (Drive drive : container.drivesIterator()) {
+                labels.add("💽  " + drive.letter + ":  " + drive.path);
+                targets.add(new File(drive.path));
+            }
+        }
+        else {
+            labels.add("⬆  ..");
+            targets.add(isRoot(container, dir) ? null : dir.getParentFile());
+            File[] files = dir.listFiles();
+            if (files != null) {
+                Arrays.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+                for (File file : files) {
+                    if (file.isDirectory() && !file.getName().startsWith(".")) {
+                        labels.add("📁  " + file.getName());
+                        targets.add(file);
+                    }
+                }
+                for (File file : files) {
+                    if (file.isFile() && file.getName().toLowerCase(Locale.ENGLISH).endsWith(".exe")) {
+                        labels.add("🎮  " + file.getName());
+                        targets.add(file);
+                    }
+                }
+            }
+        }
+
+        new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(dir == null ? "Choose a drive" : dir.getPath())
+            .setItems(labels.toArray(new String[0]), (d, which) -> {
+                File target = targets.get(which);
+                if (target != null && target.isFile()) addGame(activity, container, target);
+                else pickExe(activity, container, target);
+            })
+            .setNegativeButton(android.R.string.cancel, (d, w) -> show(activity, container))
+            .show();
+    }
+
+    private static boolean isRoot(Container container, File dir) {
+        String path = dir.getPath();
+        if (path.equals(new File(container.getRootDir(), ".wine/drive_c").getPath())) return true;
+        for (Drive drive : container.drivesIterator()) if (path.equals(new File(drive.path).getPath())) return true;
+        return false;
+    }
+
+    // ------------------------------------------------------------- add a game
+    private static void addGame(Activity activity, Container container, File exe) {
+        try {
+            String name = exe.getName().substring(0, exe.getName().length() - 4);
+            String dosPath = WineUtils.unixToDOSPath(exe.getPath(), container);
+            String dosDir = dosPath.substring(0, dosPath.lastIndexOf('\\'));
+            if (dosDir.length() == 2) dosDir += "\\";
+            File desktopDir = new File(container.getUserDir(), "Desktop");
+            if (!desktopDir.isDirectory()) desktopDir.mkdirs();
+
+            // the game's own icon
+            String iconName = "windroid_" + name.toLowerCase(Locale.ENGLISH).replaceAll("[^a-z0-9]+", "_");
+            Bitmap icon = null;
+            try {
+                icon = PEParser.extractIcon(exe);
+            }
+            catch (Throwable e) {}
+            if (icon != null) {
+                File iconsDir = container.getIconsDir(64);
+                if (!iconsDir.isDirectory()) iconsDir.mkdirs();
+                try (FileOutputStream out = new FileOutputStream(new File(iconsDir, iconName + ".png"))) {
+                    Bitmap.createScaledBitmap(icon, 64, 64, true).compress(Bitmap.CompressFormat.PNG, 100, out);
+                }
+            }
+
+            // Winlator shortcut ("Games" list + this screen)
+            String desktop = "[Desktop Entry]\n" +
+                "Name=" + name + "\n" +
+                "Exec=env WINEPREFIX=\"/home/xuser/.wine\" wine " + dosPath.replace("\\", "\\\\\\\\").replace(" ", "\\ ") + "\n" +
+                "Type=Application\n" +
+                "StartupNotify=true\n" +
+                "Path=" + dosDir + "\n" +
+                (icon != null ? "Icon=" + iconName + "\n" : "") +
+                "StartupWMClass=" + exe.getName().toLowerCase(Locale.ENGLISH) + "\n";
+            FileUtils.writeString(new File(desktopDir, name + ".desktop"), desktop);
+
+            // Windows shortcut (icon on the Windows desktop)
+            if (dosPath.matches("\\A\\p{ASCII}*\\z")) {
+                try (FileOutputStream out = new FileOutputStream(new File(desktopDir, name + ".lnk"))) {
+                    out.write(WindroidDesktop.link(dosPath, dosDir, "", dosPath, 0));
+                }
+            }
+            AppUtils.showToast(activity, name + " added");
+        }
+        catch (Exception e) {
+            AppUtils.showToast(activity, "Could not add the game: " + e.getMessage());
+        }
+        show(activity, container);
+    }
+
+    // ------------------------------------------------------------- tile
+    private static View tile(Activity activity, Bitmap icon, String symbol, String label, float density,
+                             View.OnClickListener onClick, View.OnLongClickListener onLongClick) {
+        LinearLayout item = new LinearLayout(activity);
+        item.setOrientation(LinearLayout.VERTICAL);
+        item.setGravity(Gravity.CENTER_HORIZONTAL);
+        item.setPadding(dp(6, density), dp(8, density), dp(6, density), dp(8, density));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xff0d0f11);
+        bg.setStroke(dp(1, density), 0xff1f2a44);
+        bg.setCornerRadius(dp(8, density));
+        item.setBackground(bg);
+
+        if (icon != null) {
+            ImageView image = new ImageView(activity);
+            image.setImageBitmap(icon);
+            item.addView(image, new LinearLayout.LayoutParams(dp(52, density), dp(52, density)));
+        }
+        else {
+            TextView sym = new TextView(activity);
+            sym.setText(symbol != null ? symbol : "🎮");
+            sym.setTextSize(symbol != null ? 34 : 30);
+            sym.setTextColor(NAVY);
+            sym.setTypeface(Typeface.DEFAULT_BOLD);
+            sym.setGravity(Gravity.CENTER);
+            item.addView(sym, new LinearLayout.LayoutParams(dp(52, density), dp(52, density)));
+        }
+
+        TextView text = new TextView(activity);
+        text.setText(label);
+        text.setTextColor(Color.WHITE);
+        text.setTextSize(11);
+        text.setGravity(Gravity.CENTER);
+        text.setMaxLines(2);
+        text.setEllipsize(TextUtils.TruncateAt.END);
+        item.addView(text, new LinearLayout.LayoutParams(dp(78, density), LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        item.setOnClickListener(onClick);
+        if (onLongClick != null) item.setOnLongClickListener(onLongClick);
+
+        GridLayout.LayoutParams params = new GridLayout.LayoutParams();
+        params.setMargins(dp(4, density), dp(4, density), dp(4, density), dp(4, density));
+        item.setLayoutParams(params);
+        return item;
+    }
+
+    private static int dp(int value, float density) {
+        return Math.round(value * density);
+    }
+}
+'''
+NAVY = "#2a4bb5"
+
+
+def patch_gaming_menu():
+    java = os.path.join(MAIN, "java", "com", "winlator")
+    with open(os.path.join(java, "core", "WindroidGaming.java"), "w", encoding="utf-8") as f:
+        f.write(GAMING_JAVA)
+    edit(os.path.join(MAIN, "res", "menu", "container_popup_menu.xml"), [
+        ('android:id="@+id/menu_item_file_manager" android:title="@string/file_manager" android:icon="@drawable/icon_popup_menu_file_manager"',
+         'android:id="@+id/menu_item_file_manager" android:title="Gaming" android:icon="@drawable/icon_shortcut"'),
+        ('android:title="@string/duplicate" android:icon="@drawable/icon_popup_menu_duplicate"',
+         'android:title="Copy Container" android:icon="@drawable/icon_popup_menu_duplicate"'),
+        ('android:id="@+id/menu_item_remove" android:title="@string/remove"',
+         'android:id="@+id/menu_item_remove" android:title="Remove Container"'),
+    ])
+    edit(os.path.join(java, "ContainersFragment.java"), [(
+        "                        activity.showFragment(new ContainerFileManagerFragment(container.id));\n",
+        "                        com.winlator.core.WindroidGaming.show(activity, container);\n",
+    )])
+    # navy blue icons / accents (dark theme)
+    edit(os.path.join(MAIN, "res", "values", "styles.xml"), [(
+        '    <style name="AppThemeDark" parent="@style/AppThemeBase">\n        <item name="colorAccent">#0288d1</item>',
+        f'    <style name="AppThemeDark" parent="@style/AppThemeBase">\n        <item name="colorAccent">{NAVY}</item>',
+    )])
+    log("computer menu: Gaming / Edit / Copy Container / Remove Container / Storage Info (navy)")
+
+
+# ---------------------------------------------------------------------
+# 17) Debug Logs also show DXVK's own messages (Winlator hides them)
+# ---------------------------------------------------------------------
+def patch_dxvk_logs():
+    edit(os.path.join(MAIN, "java", "com", "winlator", "XServerDisplayActivity.java"), [(
+        '        if (!enableWineDebug && preferences.getBoolean(com.winlator.core.WindroidDebugLogs.PREF_KEY, false)) envVars.put("WINEDEBUG", "err+all,fixme-all");\n',
+        '        if (!enableWineDebug && preferences.getBoolean(com.winlator.core.WindroidDebugLogs.PREF_KEY, false)) envVars.put("WINEDEBUG", "err+all,fixme-all");\n'
+        '        if (preferences.getBoolean(com.winlator.core.WindroidDebugLogs.PREF_KEY, false)) {\n'
+        '            envVars.put("DXVK_LOG_LEVEL", "info");\n'
+        '            envVars.put("DXVK_LOG_PATH", "none");\n'
+        '        }\n',
+    )])
+    log("debug logs: DXVK messages on")
+
+
+# ---------------------------------------------------------------------
 if __name__ == "__main__":
     patch_gradle()
     patch_names()
@@ -1957,4 +2276,6 @@ if __name__ == "__main__":
     patch_triple_tap()
     patch_logo()
     patch_ui_identity()
+    patch_gaming_menu()
+    patch_dxvk_logs()
     log("done - Windroid Gaming is ready to build")
