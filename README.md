@@ -34,17 +34,27 @@ If you enjoy this app, please support the original project: [buymeacoffee.com/br
 ## What Windroid Gaming adds to Winlator 11.0
 
 - Own name, icon and package (`com.windroid`): installs **next to** the official Winlator, without touching it
-- Windroid logo, wallpapers (beige and green) and a black dark theme
-- Desktop look: **XP / Windows 7 / Windows 10 / Light / Dark** (dropdown in the computer settings)
+- Windroid logo, wallpaper and a black dark theme
 - Blue taskbar with a green **Start**, clock and open programs
-- Real Windows desktop icons: **Computer** (opens the file manager) and **Recycle Bin**
-- File manager right-click → **Send To → Desktop** (makes a game shortcut on the desktop)
+- **A real Windows desktop** (`windesk.exe`, source inside `rebrand.py`):
+  icons in columns like Windows, drag an icon to move it, double tap to open,
+  right click → Open / Rename / Delete / **Properties** (size, 32/64-bit, DirectX version) and **Refresh**
+- **Recycle Bin:** deleted things wait there and can be restored
+- Closing the file manager no longer closes the computer
+- File manager right-click → **Send To → Desktop**, **Recycle Bin**, **Properties**
 - **3 quick taps = right click** (touch screens have no right button)
-- File manager choice: Winlator File Manager or Windows Explorer
+- Computer settings in 4 tabs: General + Wine, Components, Variables & Drives, Advanced
+- **Gaming:** each game has its own settings, separate from the computer
+- **Save settings / ⭐ Default settings:** tested settings travel with the app (`game_settings.json`)
+- **⚡ Turbo (per game):** the game runs on the fastest cores (you choose how much of the processor, 80% by default),
+  background apps are closed before the game, Box64 Performance, more graphics memory,
+  32-bit games may use up to 4 GB, Android game mode, screen stays on
+- **DXVK-Sarek** (DXVK for older GPUs) built in
 - "Games" and "Computers" instead of "Shortcuts" and "Containers"
 - **"PC" on-screen gamepad** (PSP / PPSSPP style: △ □ ○ ✕, L1 L2 R1 R2, D-pad, stick, Select, Start)
 - **Debug Logs:** turn it on in Settings and a 🐞 menu appears with one log per game run:
-  a summary, hints for known problems, the DirectX files really used, and app crashes ("app stopped")
+  a summary, hints for known problems, the DirectX files really used, and app crashes ("app stopped").
+  With Debug Logs on, **Gaming → 📤 Export settings** makes `game_settings.json` for this repository
 
 ## Project status
 
