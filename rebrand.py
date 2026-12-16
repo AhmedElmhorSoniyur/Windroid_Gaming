@@ -2090,7 +2090,7 @@ import java.util.Locale;
 //  The games of one computer as big icons, like a Windows desktop:
 //    +            pick a game .exe from the computer's drives
 //    tap icon     start the game
-//    hold icon    remove it
+//    hold icon    game settings / tested settings / remove
 //  Each game is saved as a normal Winlator shortcut (.desktop, so it is
 //  also in "Games") + a Windows shortcut (.lnk, so it is also on the
 //  Windows desktop) + the game's own icon taken from the .exe.
@@ -2114,25 +2114,15 @@ public abstract class WindroidGaming {
         }, null));
 
         for (final Shortcut shortcut : games(container)) {
-            grid.addView(tile(activity, shortcut.icon, null, shortcut.name, density, (v) -> {
+            grid.addView(tile(activity, shortcut.icon, null, (WindroidGameDB.find(activity, shortcut) != null ? "\u2B50 " : "") + shortcut.name, density, (v) -> {
                 if (dialog[0] != null) dialog[0].dismiss();
+                // the game's remembered settings (if any) are used by the shortcut
                 Intent intent = new Intent(activity, XServerDisplayActivity.class);
                 intent.putExtra("container_id", container.id);
-                String unixPath = WineUtils.dosToUnixPath(shortcut.path, container);
-                if (unixPath != null && new File(unixPath).isFile()) intent.putExtra("exec_path", unixPath);
-                else intent.putExtra("shortcut_path", shortcut.file.getPath());
+                intent.putExtra("shortcut_path", shortcut.file.getPath());
                 activity.startActivity(intent);
             }, (v) -> {
-                new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle(shortcut.name)
-                    .setMessage("Remove this game icon? (the game files stay)")
-                    .setPositiveButton("Remove", (d, w) -> {
-                        remove(shortcut);
-                        if (dialog[0] != null) dialog[0].dismiss();
-                        show(activity, container);
-                    })
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show();
+                gameMenu(activity, container, shortcut, dialog[0]);
                 return true;
             }));
         }
@@ -2192,6 +2182,38 @@ public abstract class WindroidGaming {
             catch (Exception e) {}
         }
         return list;
+    }
+
+    // ------------------------------------------------------------- per-game settings
+    // Each game has its own settings (Game settings), separate from the
+    // computer. Tested settings come from the game database (WindroidGameDB).
+    private static void gameMenu(final Activity activity, final Container container, final Shortcut shortcut, final AlertDialog parent) {
+        final boolean tested = WindroidGameDB.find(activity, shortcut) != null;
+        final String[] items = tested
+            ? new String[]{"\u2699  Game settings", "\u2B50  Default settings (tested)", "\uD83D\uDDD1  Remove game"}
+            : new String[]{"\u2699  Game settings", "\uD83D\uDDD1  Remove game"};
+        new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(shortcut.name)
+            .setItems(items, (d, which) -> {
+                String item = items[which];
+                if (parent != null) parent.dismiss();
+                if (item.contains("Game settings")) {
+                    com.winlator.contentdialog.ShortcutSettingsDialog settings = new com.winlator.contentdialog.ShortcutSettingsDialog(activity, shortcut);
+                    settings.setOnDismissListener((x) -> show(activity, container));
+                    settings.show();
+                }
+                else if (item.contains("Default settings")) {
+                    WindroidGameDB.apply(activity, shortcut);
+                    AppUtils.showToast(activity, shortcut.name + ": tested settings applied");
+                    show(activity, container);
+                }
+                else {
+                    remove(shortcut);
+                    show(activity, container);
+                }
+            })
+            .setNegativeButton(android.R.string.cancel, (d, w) -> {})
+            .show();
     }
 
     private static void remove(Shortcut shortcut) {
@@ -2289,7 +2311,13 @@ public abstract class WindroidGaming {
                 (icon != null ? "Icon=" + iconName + "\n" : "") +
                 "StartupWMClass=" + exe.getName().toLowerCase(Locale.ENGLISH) + "\n" +
                 (wrapper != null ? "\n[Extra Data]\ndxwrapper=" + wrapper + "\n" : "");
-            FileUtils.writeString(new File(desktopDir, name + ".desktop"), desktop);
+            File desktopFile = new File(desktopDir, name + ".desktop");
+            FileUtils.writeString(desktopFile, desktop);
+            boolean tested = false;
+            try {
+                tested = WindroidGameDB.apply(activity, new Shortcut(container, desktopFile));
+            }
+            catch (Exception e) {}
 
             // Windows shortcut (icon on the Windows desktop)
             if (dosPath.matches("\\A\\p{ASCII}*\\z")) {
@@ -2305,7 +2333,7 @@ public abstract class WindroidGaming {
                     .setPositiveButton(android.R.string.ok, null)
                     .show();
             }
-            else AppUtils.showToast(activity, name + " added" + (wrapper != null ? " (old DirectDraw game: CNC DDraw)" : ""));
+            else AppUtils.showToast(activity, name + " added" + (tested ? " \u2B50 with tested settings" : ""));
         }
         catch (Exception e) {
             AppUtils.showToast(activity, "Could not add the game: " + e.getMessage());
@@ -2711,7 +2739,7 @@ def patch_sarek():
     count = 0
     for member in src.getmembers():
         parts = member.name.split("/")
-        if member.isfile() and len(parts) == 4 and parts[1] == "build" and parts[3].endswith(".dll"):
+        if member.isfile() and len(parts) == 4 and parts[1] == "build" and parts[3].endswith(".dll") and parts[3] != "ddraw.dll":
             folder = {"x64": "system32", "x32": "syswow64"}.get(parts[2])
             if not folder:
                 continue
@@ -2721,7 +2749,7 @@ def patch_sarek():
             dst.addfile(info, io.BytesIO(payload))
             count += 1
     dst.close()
-    if count < 8:
+    if count < 8:   # 5 x64 + 5 x32 (ddraw.dll left out: D7VK must sit next to the game)
         sys.exit("[windroid] ERROR: DXVK-Sarek archive has an unexpected layout")
     target = os.path.join(MAIN, "assets", "dxwrapper", f"dxvk-{SAREK_VERSION}.tzst")
     proc = subprocess.run(["zstd", "-q", "-19", "-c"], input=out.getvalue(), stdout=subprocess.PIPE, check=True)
@@ -2967,6 +2995,312 @@ def patch_dx_chooser():
 
 
 # ---------------------------------------------------------------------
+# 22) Computer settings: tabs at the very top (black bar, selected tab in
+#     navy), a new first tab "General" holds name / screen / drivers
+# ---------------------------------------------------------------------
+def patch_settings_tabs():
+    layout = os.path.join(MAIN, "res", "layout", "container_detail_fragment.xml")
+    with open(layout, encoding="utf-8") as f:
+        text = f.read()
+    tab_start = text.index("            <com.google.android.material.tabs.TabLayout")
+    tab_end = text.index("            </com.google.android.material.tabs.TabLayout>\n") + len("            </com.google.android.material.tabs.TabLayout>\n")
+    tabs = text[tab_start:tab_end]
+    # first child of the page's main LinearLayout
+    first = text.index("            <TextView", 0)
+    general = text[first:tab_start]
+    if "@string/name" not in general or "@string/show_fps" not in general:
+        sys.exit("[windroid] ERROR: settings layout changed (General block)")
+    tabs = (tabs.replace('android:background="@drawable/tab_layout_background"', 'android:background="#000000"')
+                .replace('app:tabTextColor="?attr/tabTextColor"',
+                         'app:tabTextColor="#9aa3ad"\n                app:tabSelectedTextColor="' + NAVY + '"\n                app:tabIndicatorColor="' + NAVY + '"')
+                .replace('app:tabGravity="center"', 'app:tabGravity="start"')
+                .replace('app:tabMode="auto"', 'app:tabMode="scrollable"')
+                .replace('android:layout_marginTop="8dp"\n', ''))
+    tabs = tabs.replace(">\n\n                <com.google.android.material.tabs.TabItem",
+                        ">\n\n                <com.google.android.material.tabs.TabItem\n"
+                        "                    android:layout_width=\"match_parent\"\n"
+                        "                    android:layout_height=\"wrap_content\"\n"
+                        "                    android:text=\"General\" />\n\n"
+                        "                <com.google.android.material.tabs.TabItem", 1)
+    wrapped = ("            <LinearLayout\n"
+               "                android:id=\"@+id/LLTabGeneral\"\n"
+               "                android:layout_width=\"match_parent\"\n"
+               "                android:layout_height=\"wrap_content\"\n"
+               "                android:orientation=\"vertical\">\n\n"
+               + "\n".join(("    " + line) if line.strip() else line for line in general.rstrip("\n").split("\n"))
+               + "\n            </LinearLayout>\n\n")
+    text = text[:first] + tabs + "\n" + wrapped + text[tab_end:]
+    with open(layout, "w", encoding="utf-8") as f:
+        f.write(text)
+    edit(os.path.join(MAIN, "java", "com", "winlator", "ContainerDetailFragment.java"), [(
+        "        }, R.id.LLTabWineConfiguration, R.id.LLTabWinComponents,",
+        "        }, R.id.LLTabGeneral, R.id.LLTabWineConfiguration, R.id.LLTabWinComponents,",
+    )])
+    log("computer settings: tabs on top (General first), black bar, navy selected tab")
+
+
+# ---------------------------------------------------------------------
+# 23) Game settings: every game keeps its own settings (separate from the
+#     computer). In the game settings: DX Wrapper chooser (with
+#     DXVK-Sarek) + a card "Save settings" / "Default settings".
+#     Saved settings go to Download/Windroid/game_settings.json; put that
+#     file in the GitHub project as game_settings.json and every build
+#     carries the tested settings for everyone.
+# ---------------------------------------------------------------------
+GAMEDB_JAVA = r'''package com.winlator.core;
+
+import android.app.Dialog;
+import android.content.Context;
+import android.os.Environment;
+import android.text.format.DateFormat;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import com.winlator.container.Container;
+import com.winlator.container.Shortcut;
+import com.winlator.inputcontrols.InputControlsManager;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.InputStream;
+import java.util.Iterator;
+import java.util.Locale;
+
+// =====================================================================
+//  Windroid Gaming - game settings database
+//  "Save settings" (game settings) writes the game's working settings to
+//      Download/Windroid/game_settings.json
+//  Upload that file to the GitHub project (game_settings.json) and every
+//  next build carries it: then any user taps "Default settings" (or just
+//  adds the game in Gaming) and gets the same settings at once.
+//  Games are matched by the name of their .exe file.
+// =====================================================================
+public abstract class WindroidGameDB {
+    private static final String ASSET = "windroid/game_settings.json";
+    private static final String[] KEYS = {"screenSize", "graphicsDriver", "graphicsDriverConfig", "dxwrapper", "dxwrapperConfig",
+        "audioDriver", "audioDriverConfig", "forceFullscreen", "wincomponents", "envVars", "box64Preset", "controlsProfile",
+        "dinputMapperType", "preferredInputApi", "execArgs"};
+
+    public static File localFile() {
+        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Windroid");
+        return new File(dir, "game_settings.json");
+    }
+
+    public static String key(Shortcut shortcut) {
+        String path = shortcut.path != null ? shortcut.path : "";
+        int slash = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'));
+        return path.substring(slash + 1).trim().toLowerCase(Locale.ENGLISH);
+    }
+
+    private static JSONObject read(Context context) {
+        JSONObject all = new JSONObject();
+        try (InputStream in = context.getAssets().open(ASSET)) {
+            byte[] data = new byte[in.available()];
+            int n = 0;
+            while (n < data.length) {
+                int r = in.read(data, n, data.length - n);
+                if (r < 0) break;
+                n += r;
+            }
+            merge(all, new JSONObject(new String(data, 0, n, "UTF-8")));
+        }
+        catch (Exception e) {}
+        try {
+            File local = localFile();
+            if (local.isFile()) merge(all, new JSONObject(FileUtils.readString(local)));
+        }
+        catch (Exception e) {}
+        return all;
+    }
+
+    private static void merge(JSONObject into, JSONObject from) throws Exception {
+        Iterator<String> keys = from.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            into.put(k, from.get(k));
+        }
+    }
+
+    public static JSONObject find(Context context, Shortcut shortcut) {
+        String key = key(shortcut);
+        if (key.isEmpty()) return null;
+        return read(context).optJSONObject(key);
+    }
+
+    // ------------------------------------------------------------- save
+    public static boolean save(Context context, Shortcut shortcut) {
+        try {
+            Container c = shortcut.container;
+            JSONObject settings = new JSONObject();
+            settings.put("screenSize", shortcut.getExtra("screenSize", c.getScreenSize()));
+            settings.put("graphicsDriver", shortcut.getExtra("graphicsDriver", c.getGraphicsDriver()));
+            settings.put("graphicsDriverConfig", shortcut.getExtra("graphicsDriverConfig", c.getGraphicsDriverConfig()));
+            settings.put("dxwrapper", shortcut.getExtra("dxwrapper", c.getDXWrapper()));
+            settings.put("dxwrapperConfig", shortcut.getExtra("dxwrapperConfig", c.getDXWrapperConfig()));
+            settings.put("audioDriver", shortcut.getExtra("audioDriver", c.getAudioDriver()));
+            settings.put("audioDriverConfig", shortcut.getExtra("audioDriverConfig", c.getAudioDriverConfig()));
+            settings.put("wincomponents", shortcut.getExtra("wincomponents", c.getWinComponents()));
+            settings.put("box64Preset", shortcut.getExtra("box64Preset", c.getBox64Preset()));
+            for (String k : new String[]{"forceFullscreen", "envVars", "controlsProfile", "dinputMapperType", "preferredInputApi", "execArgs"}) {
+                String value = shortcut.getExtra(k);
+                if (!value.isEmpty()) settings.put(k, value);
+            }
+
+            JSONObject entry = new JSONObject();
+            entry.put("game", shortcut.name);
+            entry.put("tested", DateFormat.format("yyyy-MM-dd", System.currentTimeMillis()).toString());
+            entry.put("phone", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL);
+            entry.put("settings", settings);
+
+            File file = localFile();
+            file.getParentFile().mkdirs();
+            JSONObject local = file.isFile() ? new JSONObject(FileUtils.readString(file)) : new JSONObject();
+            local.put(key(shortcut), entry);
+            return FileUtils.writeString(file, local.toString(2));
+        }
+        catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------- apply
+    public static boolean apply(Context context, Shortcut shortcut) {
+        JSONObject entry = find(context, shortcut);
+        if (entry == null) return false;
+        JSONObject settings = entry.optJSONObject("settings");
+        if (settings == null) return false;
+        InputControlsManager controls = null;
+        for (String k : KEYS) {
+            String value = settings.has(k) ? settings.optString(k, null) : null;
+            if (k.equals("controlsProfile") && value != null) {
+                try {
+                    if (controls == null) controls = new InputControlsManager(context);
+                    if (controls.getProfile(Integer.parseInt(value)) == null) value = null;
+                }
+                catch (Exception e) {
+                    value = null;
+                }
+            }
+            shortcut.putExtra(k, value);
+        }
+        shortcut.saveData();
+        return true;
+    }
+
+    // ------------------------------------------------------------- the card in game settings
+    public static void addCard(final Dialog dialog, ViewGroup content, final Shortcut shortcut, final Runnable confirm, final Runnable reopen) {
+        final Context context = dialog.getContext();
+        float density = context.getResources().getDisplayMetrics().density;
+        LinearLayout card = new LinearLayout(context);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(Math.round(8 * density), Math.round(8 * density), Math.round(8 * density), Math.round(8 * density));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(0xff0d0f11);
+        bg.setStroke(Math.round(density), 0xff2a4bb5);
+        bg.setCornerRadius(8 * density);
+        card.setBackground(bg);
+
+        final JSONObject entry = find(context, shortcut);
+        TextView info = new TextView(context);
+        info.setTextColor(0xffbbbbbb);
+        info.setTextSize(12);
+        info.setText(entry != null
+            ? "⭐ Tested settings found for " + key(shortcut) + " (" + entry.optString("tested") + ", " + entry.optString("phone") + ")"
+            : "No tested settings for " + key(shortcut) + " yet. When the game works, tap Save settings.");
+        card.addView(info);
+
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+
+        Button save = new Button(context);
+        save.setText("💾 Save settings");
+        save.setAllCaps(false);
+        save.setOnClickListener((v) -> {
+            confirm.run();
+            boolean ok = save(context, shortcut);
+            AppUtils.showToast(context, ok ? "Saved to Download/Windroid/game_settings.json" : "Could not save the settings");
+            dialog.dismiss();
+        });
+        row.addView(save, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        Button defaults = new Button(context);
+        defaults.setText("⭐ Default settings");
+        defaults.setAllCaps(false);
+        defaults.setEnabled(entry != null);
+        defaults.setOnClickListener((v) -> {
+            if (apply(context, shortcut)) {
+                AppUtils.showToast(context, "Tested settings applied");
+                dialog.dismiss();
+                if (reopen != null) reopen.run();
+            }
+        });
+        row.addView(defaults, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        card.addView(row);
+
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.bottomMargin = Math.round(8 * density);
+        content.addView(card, 0, params);
+    }
+}
+'''
+
+
+def patch_game_settings():
+    java = os.path.join(MAIN, "java", "com", "winlator")
+    with open(os.path.join(java, "core", "WindroidGameDB.java"), "w", encoding="utf-8") as f:
+        f.write(GAMEDB_JAVA)
+    path = os.path.join(java, "contentdialog", "ShortcutSettingsDialog.java")
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    n = text.count("final Context context = fragment.getContext();")
+    if n != 2:
+        sys.exit(f"[windroid] ERROR: ShortcutSettingsDialog changed ({n} context lines)")
+    text = text.replace("final Context context = fragment.getContext();", "final Context context = getContext();")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    edit(path, [
+        ("        createContentView();\n    }\n",
+         "        createContentView();\n    }\n\n"
+         "    // Windroid: game settings opened from Gaming (no Shortcuts screen behind)\n"
+         "    public ShortcutSettingsDialog(Context context, Shortcut shortcut) {\n"
+         "        super(context, R.layout.shortcut_settings_dialog);\n"
+         "        this.fragment = null;\n"
+         "        this.shortcut = shortcut;\n"
+         "        setTitle(shortcut.name);\n"
+         "        setIcon(R.drawable.icon_settings);\n"
+         "        createContentView();\n"
+         "    }\n"),
+        ("        fragment.refreshContent();", "        if (fragment != null) fragment.refreshContent();"),
+        ("        setOnConfirmCallback(() -> {\n            String name = etName.getText().toString().trim();",
+         "        final Runnable windroidConfirm = () -> {\n            String name = etName.getText().toString().trim();"),
+        ("                shortcut.saveData();\n            }\n        });\n    }\n",
+         "                shortcut.saveData();\n            }\n        };\n"
+         "        setOnConfirmCallback(windroidConfirm);\n"
+         "        com.winlator.core.WindroidGameDB.addCard(this, findViewById(R.id.LLContent), shortcut, windroidConfirm,\n"
+         "            () -> (fragment != null ? new ShortcutSettingsDialog(fragment, shortcut) : new ShortcutSettingsDialog(getContext(), shortcut)).show());\n"
+         "        com.winlator.core.WindroidDXChooser.attach(sDXWrapper, vDXWrapperConfig);\n"
+         "    }\n"),
+    ])
+    # tested settings shipped with the app
+    assets = os.path.join(MAIN, "assets", "windroid")
+    os.makedirs(assets, exist_ok=True)
+    src = os.path.join(HERE, "game_settings.json")
+    data = {}
+    if os.path.isfile(src):
+        with open(src, encoding="utf-8") as f:
+            data = json.load(f)
+    with open(os.path.join(assets, "game_settings.json"), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    log(f"game settings: Save / Default card + DX chooser; {len(data)} tested game(s) built in")
+
+
+# ---------------------------------------------------------------------
 if __name__ == "__main__":
     patch_gradle()
     patch_names()
@@ -2991,4 +3325,6 @@ if __name__ == "__main__":
     patch_sarek()
     patch_storage_access()
     patch_dx_chooser()
+    patch_settings_tabs()
+    patch_game_settings()
     log("done - Windroid Gaming is ready to build")
