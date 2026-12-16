@@ -929,7 +929,9 @@ public abstract class WindroidDebugLogs {
             writer.write("Time: " + DateFormat.format("yyyy-MM-dd HH:mm:ss", now) + "\n");
             if (container != null) {
                 writer.write("Container: " + container.getName() + "\n");
-                writer.write("Graphics: " + container.getGraphicsDriver() + " | DX: " + container.getDXWrapper() + " | Screen: " + container.getScreenSize() + "\n");
+                String dxName = container.getDXWrapper();
+                if (dxName.equals("dxvk") && "1.14.1".equals(new KeyValueSet(container.getDXWrapperConfig()).get("version"))) dxName = "dxvk-sarek";
+                writer.write("Graphics: " + container.getGraphicsDriver() + " | DX: " + dxName + " | Screen: " + container.getScreenSize() + "\n");
                 String extraDxvk = container.getExtra("windroidDxvkOptions", "").trim();
                 if (!extraDxvk.isEmpty()) writer.write("Extra DXVK options: " + extraDxvk.replace("\n", " ; ") + "\n");
             }
@@ -2752,6 +2754,219 @@ def patch_storage_access():
 
 
 # ---------------------------------------------------------------------
+# 21) DX Wrapper chooser (names + what each is for + blue check, DXVK-Sarek
+#     as its own choice) and a calmer Desktop box: theme and wallpaper
+#     pickers hidden (Dark + Windroid wallpaper stay the default)
+# ---------------------------------------------------------------------
+DXCHOOSER_JAVA = r'''package com.winlator.core;
+
+import android.app.AlertDialog;
+import android.content.Context;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.SpinnerAdapter;
+import android.widget.TextView;
+
+import java.util.ArrayList;
+import java.util.Locale;
+
+// =====================================================================
+//  Windroid Gaming - DX Wrapper chooser
+//  Tapping "DX Wrapper" opens a list with every translator, what it is
+//  for, and a blue check on the one in use. DXVK-Sarek (DXVK for older
+//  GPUs like Mali) is its own choice here: inside it is DXVK, version
+//  SAREK. The name in use is written under the box.
+// =====================================================================
+public abstract class WindroidDXChooser {
+    public static final String SAREK = "1.14.1";
+    private static final int BLUE = 0xff2a4bb5;
+
+    private static final String[][] CHOICES = {
+        {"dxvk", "DXVK", "Direct3D 8 - 11 to Vulkan. The best choice for most games (GTA, PES)."},
+        {"sarek", "DXVK-Sarek", "DXVK made for older GPUs like Mali. Direct3D 3 - 11, old games too. Try it when a game shows a black screen or closes."},
+        {"wined3d", "WineD3D", "DirectX 1 - 11 to OpenGL. For old 3D games when DXVK does not work."},
+        {"cnc-ddraw", "CNC DDraw", "DirectDraw for classic 2D games."},
+        {"vkd3d", "VKD3D", "Direct3D 12 to Vulkan. New games only."},
+    };
+
+    public static void attach(final Spinner spinner, final View configView) {
+        final Context context = spinner.getContext();
+        final float density = context.getResources().getDisplayMetrics().density;
+
+        // "In use: ..." under the box
+        final TextView info = new TextView(context);
+        info.setTextColor(BLUE);
+        info.setTextSize(13);
+        info.setTypeface(Typeface.DEFAULT_BOLD);
+        info.setPadding(dp(4, density), dp(2, density), 0, dp(6, density));
+        View row = (View)spinner.getParent();
+        ViewGroup parent = (ViewGroup)row.getParent();
+        parent.addView(info, parent.indexOfChild(row) + 1);
+        spinner.postDelayed(() -> updateInfo(spinner, configView, info), 300);
+
+        spinner.setOnTouchListener((v, event) -> {
+            if (event.getAction() == MotionEvent.ACTION_UP) show(spinner, configView, info);
+            return true;
+        });
+    }
+
+    private static String current(Spinner spinner, View configView) {
+        Object item = spinner.getSelectedItem();
+        if (item == null) return "";
+        String id = StringUtils.parseIdentifier(item);
+        if (id.equals("dxvk") && SAREK.equals(new KeyValueSet(configView.getTag()).get("version"))) return "sarek";
+        return id;
+    }
+
+    private static void updateInfo(Spinner spinner, View configView, TextView info) {
+        String id = current(spinner, configView);
+        for (String[] choice : CHOICES) {
+            if (choice[0].equals(id)) {
+                info.setText("✔ In use: " + choice[1] + (id.equals("sarek") ? " " + SAREK : ""));
+                return;
+            }
+        }
+        info.setText("");
+    }
+
+    private static void show(final Spinner spinner, final View configView, final TextView info) {
+        final Context context = spinner.getContext();
+        final float density = context.getResources().getDisplayMetrics().density;
+
+        // only the wrappers this graphics driver offers (+ Sarek when DXVK is there)
+        ArrayList<String> available = new ArrayList<>();
+        SpinnerAdapter adapter = spinner.getAdapter();
+        for (int i = 0; i < adapter.getCount(); i++) available.add(StringUtils.parseIdentifier(adapter.getItem(i)));
+        if (available.contains("dxvk")) available.add("sarek");
+
+        final AlertDialog[] dialog = {null};
+        LinearLayout list = new LinearLayout(context);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(8, density), dp(8, density), dp(8, density), dp(8, density));
+        String selected = current(spinner, configView);
+
+        for (final String[] choice : CHOICES) {
+            if (!available.contains(choice[0])) continue;
+            boolean isSelected = choice[0].equals(selected);
+
+            LinearLayout item = new LinearLayout(context);
+            item.setOrientation(LinearLayout.HORIZONTAL);
+            item.setGravity(Gravity.CENTER_VERTICAL);
+            item.setPadding(dp(10, density), dp(10, density), dp(10, density), dp(10, density));
+
+            LinearLayout texts = new LinearLayout(context);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            TextView title = new TextView(context);
+            title.setText(choice[1]);
+            title.setTextSize(17);
+            title.setTypeface(Typeface.DEFAULT_BOLD, Typeface.BOLD_ITALIC);
+            title.setTextColor(isSelected ? BLUE : Color.WHITE);
+            TextView description = new TextView(context);
+            description.setText(choice[2]);
+            description.setTextSize(13);
+            description.setTextColor(0xffbbbbbb);
+            texts.addView(title);
+            texts.addView(description);
+            item.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+            TextView check = new TextView(context);
+            check.setText(isSelected ? "✔" : "");
+            check.setTextSize(22);
+            check.setTextColor(BLUE);
+            check.setGravity(Gravity.CENTER);
+            item.addView(check, new LinearLayout.LayoutParams(dp(36, density), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            item.setOnClickListener((v) -> {
+                select(spinner, configView, choice[0]);
+                spinner.postDelayed(() -> updateInfo(spinner, configView, info), 400);
+                if (dialog[0] != null) dialog[0].dismiss();
+            });
+            list.addView(item);
+
+            View line = new View(context);
+            line.setBackgroundColor(0xff2d3238);
+            list.addView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+        }
+
+        ScrollView scrollView = new ScrollView(context);
+        scrollView.addView(list);
+        dialog[0] = new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("DX Wrapper")
+            .setView(scrollView)
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
+    }
+
+    private static void select(final Spinner spinner, final View configView, final String id) {
+        final boolean sarek = id.equals("sarek");
+        String target = sarek ? "dxvk" : id;
+        final boolean wasSarek = SAREK.equals(new KeyValueSet(configView.getTag()).get("version"));
+        SpinnerAdapter adapter = spinner.getAdapter();
+        for (int i = 0; i < adapter.getCount(); i++) {
+            if (StringUtils.parseIdentifier(adapter.getItem(i)).equals(target)) {
+                spinner.setSelection(i);
+                break;
+            }
+        }
+        // the spinner's own listener resets the settings when the wrapper changes,
+        // so the DXVK version is written a moment later
+        spinner.postDelayed(() -> {
+            if (!target.equals("dxvk")) return;
+            KeyValueSet config = new KeyValueSet(configView.getTag());
+            if (sarek) config.put("version", SAREK);
+            else if (wasSarek) config.put("version", "");
+            configView.setTag(config.toString());
+        }, 250);
+    }
+
+    private static int dp(int value, float density) {
+        return Math.round(value * density);
+    }
+}
+'''
+
+
+def patch_dx_chooser():
+    java = os.path.join(MAIN, "java", "com", "winlator")
+    with open(os.path.join(java, "core", "WindroidDXChooser.java"), "w", encoding="utf-8") as f:
+        f.write(DXCHOOSER_JAVA.replace('SAREK = "1.14.1"', f'SAREK = "{SAREK_VERSION}"'))
+    edit(os.path.join(java, "ContainerDetailFragment.java"), [(
+        '        vDXWrapperConfig.setTag(isEditMode() ? container.getDXWrapperConfig() : "");\n',
+        '        vDXWrapperConfig.setTag(isEditMode() ? container.getDXWrapperConfig() : "");\n'
+        '        com.winlator.core.WindroidDXChooser.attach(sDXWrapper, vDXWrapperConfig);\n',
+    )])
+    layout = os.path.join(MAIN, "res", "layout", "container_detail_fragment.xml")
+    edit(layout, [
+        ('                            android:layout_height="wrap_content"\n'
+         '                            android:text="@string/theme" />\n',
+         '                            android:layout_height="wrap_content"\n'
+         '                            android:visibility="gone"\n'
+         '                            android:text="@string/theme" />\n'),
+        ('                            android:id="@+id/SWindroidTheme"\n',
+         '                            android:id="@+id/SWindroidTheme"\n'
+         '                            android:visibility="gone"\n'),
+        ('                            android:layout_height="wrap_content"\n'
+         '                            android:text="@string/background" />\n\n'
+         '                        <LinearLayout\n'
+         '                            android:layout_width="match_parent"\n',
+         '                            android:layout_height="wrap_content"\n'
+         '                            android:visibility="gone"\n'
+         '                            android:text="@string/background" />\n\n'
+         '                        <LinearLayout\n'
+         '                            android:visibility="gone"\n'
+         '                            android:layout_width="match_parent"\n'),
+    ])
+    log("DX Wrapper chooser with DXVK-Sarek; theme + wallpaper pickers hidden")
+
+
+# ---------------------------------------------------------------------
 if __name__ == "__main__":
     patch_gradle()
     patch_names()
@@ -2775,4 +2990,5 @@ if __name__ == "__main__":
     patch_dxvk_options()
     patch_sarek()
     patch_storage_access()
+    patch_dx_chooser()
     log("done - Windroid Gaming is ready to build")
