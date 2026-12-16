@@ -2146,6 +2146,35 @@ public abstract class WindroidGaming {
             .show();
     }
 
+    // ------------------------------------------------------------- all files access
+    // Android 11+ shows an app only the files it made itself, unless the user
+    // allows "All files access". Without it, games copied with the phone's own
+    // file manager look like empty folders inside Windroid.
+    public static void checkAllFilesAccess(final Activity activity) {
+        if (android.os.Build.VERSION.SDK_INT < 30) return;
+        try {
+            if (android.os.Environment.isExternalStorageManager()) return;
+        }
+        catch (Throwable e) {
+            return;
+        }
+        new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Allow access to your games")
+            .setMessage("Windroid Gaming needs \"All files access\" to see the games you copy into Download or other folders.\n\nWithout it, folders can look empty.")
+            .setPositiveButton("Allow", (d, w) -> {
+                try {
+                    Intent intent = new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                    intent.setData(android.net.Uri.parse("package:" + activity.getPackageName()));
+                    activity.startActivity(intent);
+                }
+                catch (Exception e) {
+                    activity.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                }
+            })
+            .setNegativeButton("Later", null)
+            .show();
+    }
+
     // ------------------------------------------------------------- games list
     private static ArrayList<Shortcut> games(Container container) {
         ArrayList<Shortcut> list = new ArrayList<>();
@@ -2647,6 +2676,82 @@ def patch_dxvk_options():
 
 
 # ---------------------------------------------------------------------
+# 20) DXVK-Sarek (DXVK for older GPUs, Direct3D 3-11, zlib license) as a
+#     built-in DXVK version "1.14.1", and "All files access" for games
+# ---------------------------------------------------------------------
+SAREK_VERSION = "1.14.1"
+SAREK_URL = f"https://github.com/pythonlover02/dxvk-sarek/releases/download/v{SAREK_VERSION}/dxvk-sarek-{SAREK_VERSION}.tar.gz"
+SAREK_SHA256 = "07a6d5d889e9810ce856511e853cd72d2f547ec12c0dc5d7049b32e4bfa05c25"
+
+
+def patch_sarek():
+    import hashlib, tarfile, urllib.request
+    data = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(SAREK_URL, timeout=120) as r:
+                data = r.read()
+            break
+        except Exception as e:
+            log(f"Sarek download failed ({e}), retry {attempt + 1}")
+    if data is None:
+        sys.exit("[windroid] ERROR: could not download DXVK-Sarek")
+    if hashlib.sha256(data).hexdigest() != SAREK_SHA256:
+        sys.exit("[windroid] ERROR: DXVK-Sarek download has a wrong checksum")
+
+    src = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    out = io.BytesIO()
+    dst = tarfile.open(fileobj=out, mode="w", format=tarfile.GNU_FORMAT)
+    for folder in ("system32", "syswow64"):
+        info = tarfile.TarInfo("./" + folder)
+        info.type, info.mode = tarfile.DIRTYPE, 0o755
+        dst.addfile(info)
+    count = 0
+    for member in src.getmembers():
+        parts = member.name.split("/")
+        if member.isfile() and len(parts) == 4 and parts[1] == "build" and parts[3].endswith(".dll"):
+            folder = {"x64": "system32", "x32": "syswow64"}.get(parts[2])
+            if not folder:
+                continue
+            payload = src.extractfile(member).read()
+            info = tarfile.TarInfo(f"./{folder}/{parts[3]}")
+            info.size, info.mode = len(payload), 0o644
+            dst.addfile(info, io.BytesIO(payload))
+            count += 1
+    dst.close()
+    if count < 8:
+        sys.exit("[windroid] ERROR: DXVK-Sarek archive has an unexpected layout")
+    target = os.path.join(MAIN, "assets", "dxwrapper", f"dxvk-{SAREK_VERSION}.tzst")
+    proc = subprocess.run(["zstd", "-q", "-19", "-c"], input=out.getvalue(), stdout=subprocess.PIPE, check=True)
+    with open(target, "wb") as f:
+        f.write(proc.stdout)
+    edit(os.path.join(MAIN, "java", "com", "winlator", "core", "GeneralComponents.java"), [(
+        "items = new String[]{DefaultVersion.MINOR_DXVK, DefaultVersion.MAJOR_DXVK};",
+        f'items = new String[]{{DefaultVersion.MINOR_DXVK, "{SAREK_VERSION}", DefaultVersion.MAJOR_DXVK}};',
+    )])
+    edit(os.path.join(MAIN, "java", "com", "winlator", "contentdialog", "AboutDialog.java"), [(
+        '                "Windroid Gaming by Ahmed Elmhor - Made in Egypt",\n',
+        '                "Windroid Gaming by Ahmed Elmhor - Made in Egypt",\n'
+        '                "DXVK-Sarek (<a href=\\"https://github.com/pythonlover02/DXVK-Sarek\\">github.com/pythonlover02/DXVK-Sarek</a>)",\n',
+    )])
+    log(f"DXVK-Sarek {SAREK_VERSION} added as DXVK version {SAREK_VERSION} ({count} DLLs)")
+
+
+def patch_storage_access():
+    edit(os.path.join(MAIN, "AndroidManifest.xml"), [(
+        '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>\n',
+        '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>\n'
+        '    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>\n',
+    )])
+    edit(os.path.join(MAIN, "java", "com", "winlator", "MainActivity.java"), [(
+        "        com.winlator.core.WindroidDebugLogs.installCrashHandler(this);\n",
+        "        com.winlator.core.WindroidDebugLogs.installCrashHandler(this);\n"
+        "        com.winlator.core.WindroidGaming.checkAllFilesAccess(this);\n",
+    )])
+    log("All files access asked at start (Android 11+)")
+
+
+# ---------------------------------------------------------------------
 if __name__ == "__main__":
     patch_gradle()
     patch_names()
@@ -2668,4 +2773,6 @@ if __name__ == "__main__":
     patch_dxvk_logs()
     patch_controls_button()
     patch_dxvk_options()
+    patch_sarek()
+    patch_storage_access()
     log("done - Windroid Gaming is ready to build")
