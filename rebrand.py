@@ -1178,7 +1178,7 @@ public abstract class WindroidDebugLogs {
         String lower = content.toLowerCase(Locale.ENGLISH);
         StringBuilder sb = new StringBuilder();
         if (lower.contains("unhandled page fault") && lower.contains("disabling 3d support") && !lower.contains("[dxvk"))
-            sb.append("\u2192 The game crashed before using DirectX 8/9 - probably an old DirectDraw (2D) game.\n   Set DX Wrapper = CNC DDraw for it (Gaming + adds such games with CNC DDraw by itself).\n");
+            sb.append("\u2192 The game crashed before using DirectX 8/9 - probably an old DirectDraw (2D) game.\n   Try DX Wrapper = WineD3D (old 3D games) or CNC DDraw (old 2D games) for this computer.\n");
         if (java.util.regex.Pattern.compile("init_peb starting .*\\\\0[0-9a-f]{3}").matcher(lower).find())
             sb.append("\u2192 The game folder has Arabic (non-English) letters. Old games can't read such folders\n   and close at start. Rename the folders with English letters (e.g. D:\\Games\\GTA).\n");
         if (lower.contains("app stopped"))
@@ -2116,7 +2116,9 @@ public abstract class WindroidGaming {
                 if (dialog[0] != null) dialog[0].dismiss();
                 Intent intent = new Intent(activity, XServerDisplayActivity.class);
                 intent.putExtra("container_id", container.id);
-                intent.putExtra("shortcut_path", shortcut.file.getPath());
+                String unixPath = WineUtils.dosToUnixPath(shortcut.path, container);
+                if (unixPath != null && new File(unixPath).isFile()) intent.putExtra("exec_path", unixPath);
+                else intent.putExtra("shortcut_path", shortcut.file.getPath());
                 activity.startActivity(intent);
             }, (v) -> {
                 new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
@@ -2244,8 +2246,7 @@ public abstract class WindroidGaming {
                 }
             }
 
-            // which DirectX the game uses decides the best DX wrapper for it
-            String wrapper = pickWrapper(exe);
+            String wrapper = null;   // games use the computer's own settings
 
             // Winlator shortcut ("Games" list + this screen)
             String desktop = "[Desktop Entry]\n" +
