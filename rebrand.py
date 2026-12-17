@@ -6110,18 +6110,19 @@ public abstract class WindroidTurbo {
         return shortcut != null && "1".equals(shortcut.getExtra(KEY_NO_VIDEOS));
     }
 
-    // Wine's video player (Media Foundation) is turned off for this game's .exe
-    // only, so the game skips videos Wine can't play instead of waiting for them
+    // Wine's video decoding (winegstreamer) is turned off for this game's .exe
+    // only: the game still starts (mfplat stays - games like PES 2021 need it to
+    // start at all), and every video fails at once, so the game skips it
     public static void applyVideoSetting(com.winlator.container.Container container, Shortcut shortcut) {
         if (container == null || shortcut == null || shortcut.path == null) return;
         String exe = new File(shortcut.path.replace('\\', '/')).getName();
         if (exe.isEmpty()) return;
         String key = "Software\\Wine\\AppDefaults\\" + exe + "\\DllOverrides";
         try (WineRegistryEditor registry = new WineRegistryEditor(new File(container.getRootDir(), ".wine/user.reg"))) {
-            for (String dll : new String[]{"mfplat", "mfreadwrite", "mf"}) {
-                if (videosOff(shortcut)) registry.setStringValue(key, dll, "");
-                else registry.removeValue(key, dll);
-            }
+            // the old way (mfplat off) stopped some games from starting: always undo it
+            for (String dll : new String[]{"mfplat", "mfreadwrite", "mf"}) registry.removeValue(key, dll);
+            if (videosOff(shortcut)) registry.setStringValue(key, "winegstreamer", "");
+            else registry.removeValue(key, "winegstreamer");
         }
         catch (Throwable e) {}
         if (videosOff(shortcut)) WindroidDebugLogs.note("game videos OFF for " + exe);
