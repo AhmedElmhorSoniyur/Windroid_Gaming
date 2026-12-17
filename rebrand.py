@@ -6447,8 +6447,21 @@ def patch_turbo():
          '            envVars.put("BOX64_NOBANNER", "0");\n'
          '            envVars.put("BOX64_LOG", "1");\n'
          '            envVars.put("BOX64_SHOWSEGV", "1");\n'
+         '            envVars.put("BOX64_TRACE_FILE", "stderr");   // unbuffered: nothing lost if Box64 crashes\n'
          '        }\n'),
+        ('            if (terminationCallback != null) terminationCallback.call(status);\n',
+         '            com.winlator.core.WindroidDebugLogs.note("the game\'s Box64/Wine process ended, exit status " + status + (status > 128 ? " (killed by signal " + (status - 128) + ")" : ""));\n'
+         '            if (terminationCallback != null) terminationCallback.call(status);\n'),
     ])
+    # a program that can't even start (Box64 file broken, ...) is no longer silent
+    edit(os.path.join(java, "core", "ProcessHelper.java"), [(
+        "            if (terminationCallback != null) createWaitForThread(process, terminationCallback);\n        }\n        catch (Exception e) {}\n        return pid;\n",
+        "            if (terminationCallback != null) createWaitForThread(process, terminationCallback);\n        }\n        catch (Exception e) {\n"
+        "            synchronized (debugCallbacks) {\n"
+        "                for (Callback<String> callback : debugCallbacks) callback.call(\"error: could not start \" + command + \" (\" + e + \")\");\n"
+        "            }\n"
+        "        }\n        return pid;\n",
+    )])
     edit(os.path.join(java, "XServerDisplayActivity.java"), [
         ("            graphicsDriver = container.getGraphicsDriver();\n",
          "            com.winlator.core.WindroidTurbo.setGame(shortcut);   // per-game Box64 version\n"
