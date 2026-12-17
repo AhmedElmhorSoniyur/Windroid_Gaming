@@ -983,6 +983,16 @@ public abstract class WindroidDebugLogs {
     // because a Windows game has no console. Copy new lines into the session log.
     private static volatile File currentSession = null;
 
+    // a Windroid line in the running game's log (Turbo memory, ...)
+    public static void note(String text) {
+        File session = currentSession;
+        if (session == null) return;
+        try (BufferedWriter writer = new BufferedWriter(new FileWriter(session, true))) {
+            writer.write("[" + DateFormat.format("HH:mm:ss", System.currentTimeMillis()) + "] windroid: " + text + "\n");
+        }
+        catch (IOException e) {}
+    }
+
     private static void watchDxvkLogs(final File session, final File dir) {
         dir.mkdirs();
         File[] old = dir.listFiles();
@@ -1198,7 +1208,9 @@ public abstract class WindroidDebugLogs {
         if (lower.matches("(?s).*init_peb starting l\"d:\\\\.*program files.*"))
             sb.append("\u2192 The game was started from drive D: (the download folder).\n   Install it with setup.exe first and run it from C:\\Program Files.\n");
         if (lower.contains("aac_decoder_create") || lower.contains("wg_transform_create: failed"))
-            sb.append("\u2192 The game tried to play a video (MP4: H.264 / AAC sound) and this Wine can't play it.\n   Some games wait for the video forever. Find the game's video files (.mp4 / .usm / .wmv,\n   often in a folder named movie or video) and rename them (add .off at the end), so the game skips them.\n");
+            sb.append("\u2192 The game tried to play a video (MP4: H.264 / AAC sound) and this Wine can't play it.\n   Some games wait for the video forever. Find the game's video files (.mp4 / .usm / .wmv,\n   often in a folder named movie or video) and rename them (add .off at the end), so the game skips them.\n   Videos packed inside the game's data (PES: .cpk): Game settings > \uD83C\uDFAC Game videos: OFF.\n");
+        if (lower.contains("vk_error_device_lost"))
+            sb.append("\u2192 The graphics chip gave up (DEVICE LOST). Often the phone ran out of memory for the game's textures.\n   Close other apps, use a smaller Screen Size and the lowest texture quality in the game's settings.\n   The 'windroid: turbo' lines show how much RAM the game was using.\n");
         if (lower.contains("c0000005"))
             sb.append("\u2192 The game crashed (access violation). Try Box64 Preset: Stability or Compatibility.\n");
         if (lower.contains("is incomplete, driver bug"))
@@ -5523,7 +5535,7 @@ public abstract class WindroidGameDB {
     private static final String ASSET = "windroid/game_settings.json";
     private static final String[] KEYS = {"screenSize", "graphicsDriver", "graphicsDriverConfig", "dxwrapper", "dxwrapperConfig",
         "audioDriver", "audioDriverConfig", "forceFullscreen", "wincomponents", "envVars", "box64Preset", "controlsProfile",
-        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam"};
+        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos"};
 
     public static File localFile() {
         File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Windroid");
@@ -5605,7 +5617,7 @@ public abstract class WindroidGameDB {
             settings.put("wincomponents", shortcut.getExtra("wincomponents", c.getWinComponents()));
             settings.put("box64Preset", shortcut.getExtra("box64Preset", c.getBox64Preset()));
             for (String k : new String[]{"forceFullscreen", "envVars", "controlsProfile", "dinputMapperType", "preferredInputApi", "execArgs",
-                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam"}) {
+                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos"}) {
                 String value = shortcut.getExtra(k);
                 if (!value.isEmpty()) settings.put(k, value);
             }
@@ -5712,6 +5724,18 @@ public abstract class WindroidGameDB {
             turbo.setTextColor(WindroidTurbo.isOn(shortcut) ? 0xffffd54f : 0xffffffff);
         }));
         card.addView(turbo, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // game videos on / off (for videos Wine can't play)
+        final Button videos = new Button(context);
+        final Runnable showVideos = () -> videos.setText(WindroidTurbo.videosOff(shortcut) ? "\uD83C\uDFAC Game videos: OFF (skipped)" : "\uD83C\uDFAC Game videos: ON");
+        showVideos.run();
+        videos.setAllCaps(false);
+        videos.setOnClickListener((v) -> {
+            shortcut.putExtra(WindroidTurbo.KEY_NO_VIDEOS, WindroidTurbo.videosOff(shortcut) ? null : "1");
+            shortcut.saveData();
+            showVideos.run();
+        });
+        card.addView(videos, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.bottomMargin = Math.round(8 * density);
@@ -5925,11 +5949,21 @@ public abstract class WindroidTurbo {
         if (graphicsDriverConfig != null && (graphicsDriverConfig.get("maxDeviceMemory").isEmpty() || graphicsDriverConfig.get("maxDeviceMemory").equals("0")))
             graphicsDriverConfig.put("maxDeviceMemory", vram);
         // keep decoded textures (BC1..BC7) on disk: the 2nd load of a level is much faster
-        if (graphicsDriverConfig != null) graphicsDriverConfig.put("imageCacheSize", "1024");
+        if (graphicsDriverConfig != null) {
+            long freeMB = 0;
+            try {
+                android.os.StatFs fs = new android.os.StatFs(activity.getCacheDir().getPath());
+                freeMB = fs.getAvailableBytes() >> 20;
+            }
+            catch (Throwable e) {}
+            long cacheMB = Math.max(1024, Math.min(4096, freeMB / 2));
+            graphicsDriverConfig.put("imageCacheSize", String.valueOf(cacheMB));
+            WindroidDebugLogs.note("turbo texture store " + cacheMB + " MB (phone storage free " + freeMB + " MB)");
+        }
 
-        final String startText = "\u26A1 \u0627\u0644\u0627\u0633\u062A\u062D\u0648\u0627\u0630 \u0639\u0644\u0649 \u0645\u0648\u0627\u0631\u062F \u0627\u0644\u062C\u0647\u0627\u0632";   // الاستحواذ على موارد الجهاز
-        final String gameText = "\u0625\u0639\u062F\u0627\u062F\u0627\u062A \u062E\u0627\u0635\u0629 \u0628\u0640 " + shortcut.name;   // إعدادات خاصة بـ <game>
-        activity.runOnUiThread(() -> AppUtils.showToast(activity, startText + "\n" + gameText));
+        final String startText = "\u26A1 \u062C\u0627\u0631\u064A \u062A\u0634\u063A\u064A\u0644 \u0648\u0636\u0639 \u0627\u0644\u0623\u0644\u0639\u0627\u0628 \u0627\u0644\u062E\u0627\u0635";   // جاري تشغيل وضع الألعاب الخاص
+        final String gameText = shortcut.name;
+        activity.runOnUiThread(() -> AppUtils.showToast(activity, startText));
         startNotification(activity, startText, gameText, shortcut);
 
         activity.runOnUiThread(() -> activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
@@ -6012,6 +6046,7 @@ public abstract class WindroidTurbo {
             final Handler handler = new Handler(Looper.getMainLooper());
             final long[] last = {0, 0};   // game cpu ticks, time
             final int coresUsed = coresFor(cpuPercent(shortcut));
+            final int[] ticks = {0};
             handler.post(new Runnable() {
                 @Override
                 public void run() {
@@ -6028,10 +6063,10 @@ public abstract class WindroidTurbo {
                     last[1] = now;
                     String text = cpu + "RAM " + gb(usage[1]) + " GB  \u2022  " + coresUsed + " cores  \u2022  free " + gb(freeRam(context)) + " GB";
                     android.app.Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new android.app.Notification.Builder(context, "windroid_turbo") : new android.app.Notification.Builder(context);
+                    if (++ticks[0] % 10 == 1) WindroidDebugLogs.note("turbo " + text);   // numbers go to Debug Logs, not on screen
                     b.setSmallIcon(android.R.drawable.ic_media_ff)
                      .setContentTitle(title)
                      .setContentText(gameText)
-                     .setStyle(new android.app.Notification.BigTextStyle().bigText(gameText + "\n" + text))
                      .setOngoing(true)
                      .setOnlyAlertOnce(true);
                     try {
@@ -6068,6 +6103,30 @@ public abstract class WindroidTurbo {
         return new long[]{ticks, rss};
     }
 
+    // ------------------------------------------------------------- game videos off (per game)
+    public static final String KEY_NO_VIDEOS = "windroidNoVideos";
+
+    public static boolean videosOff(Shortcut shortcut) {
+        return shortcut != null && "1".equals(shortcut.getExtra(KEY_NO_VIDEOS));
+    }
+
+    // Wine's video player (Media Foundation) is turned off for this game's .exe
+    // only, so the game skips videos Wine can't play instead of waiting for them
+    public static void applyVideoSetting(com.winlator.container.Container container, Shortcut shortcut) {
+        if (container == null || shortcut == null || shortcut.path == null) return;
+        String exe = new File(shortcut.path.replace('\\', '/')).getName();
+        if (exe.isEmpty()) return;
+        String key = "Software\\Wine\\AppDefaults\\" + exe + "\\DllOverrides";
+        try (WineRegistryEditor registry = new WineRegistryEditor(new File(container.getRootDir(), ".wine/user.reg"))) {
+            for (String dll : new String[]{"mfplat", "mfreadwrite", "mf"}) {
+                if (videosOff(shortcut)) registry.setStringValue(key, dll, "");
+                else registry.removeValue(key, dll);
+            }
+        }
+        catch (Throwable e) {}
+        if (videosOff(shortcut)) WindroidDebugLogs.note("game videos OFF for " + exe);
+    }
+
     public static void stop() {
         running = false;
         try {
@@ -6076,7 +6135,7 @@ public abstract class WindroidTurbo {
                 android.app.NotificationManager nm = (android.app.NotificationManager)notificationContext.getSystemService(Context.NOTIFICATION_SERVICE);
                 android.app.Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new android.app.Notification.Builder(notificationContext, "windroid_turbo") : new android.app.Notification.Builder(notificationContext);
                 b.setSmallIcon(android.R.drawable.ic_media_pause)
-                 .setContentTitle("\u062A\u0645 \u0625\u0639\u0627\u062F\u0629 \u0627\u0644\u0648\u0636\u0639 \u0627\u0644\u0627\u0641\u062A\u0631\u0627\u0636\u064A")
+                 .setContentTitle("\u062A\u0645 \u0627\u0644\u0631\u062C\u0648\u0639 \u0644\u0644\u0648\u0636\u0639 \u0627\u0644\u0627\u0641\u062A\u0631\u0627\u0636\u064A")   // تم الرجوع للوضع الافتراضي
                  .setAutoCancel(true);
                 if (Build.VERSION.SDK_INT >= 26) b.setTimeoutAfter(5000);
                 nm.notify(NOTIFICATION_ID, b.build());
@@ -6294,7 +6353,8 @@ def patch_turbo():
     edit(os.path.join(java, "XServerDisplayActivity.java"), [
         ("                win32AppWorkarounds.applyStartupWorkarounds(!shortcut.wmClass.isEmpty() ? shortcut.wmClass : shortcut.path);\n",
          "                win32AppWorkarounds.applyStartupWorkarounds(!shortcut.wmClass.isEmpty() ? shortcut.wmClass : shortcut.path);\n"
-         "                com.winlator.core.WindroidTurbo.onLaunch(this, shortcut, win32AppWorkarounds, dxwrapperConfig, graphicsDriverConfig);\n"),
+         "                com.winlator.core.WindroidTurbo.onLaunch(this, shortcut, win32AppWorkarounds, dxwrapperConfig, graphicsDriverConfig);\n"
+         "                com.winlator.core.WindroidTurbo.applyVideoSetting(container, shortcut);\n"),
         ("            if (shortcut != null) envVars.putAll(shortcut.getExtra(\"envVars\"));\n",
          "            if (shortcut != null) envVars.putAll(shortcut.getExtra(\"envVars\"));\n"
          "            com.winlator.core.WindroidTurbo.envVars(shortcut, envVars);\n"),
