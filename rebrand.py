@@ -1197,6 +1197,8 @@ public abstract class WindroidDebugLogs {
             sb.append("\u2192 The game tried to change the screen size / go full screen and got stuck.\n   Run the game's settings tool and choose Windowed + 800x600,\n   or set the container Screen Size to the game's resolution.\n");
         if (lower.matches("(?s).*init_peb starting l\"d:\\\\.*program files.*"))
             sb.append("\u2192 The game was started from drive D: (the download folder).\n   Install it with setup.exe first and run it from C:\\Program Files.\n");
+        if (lower.contains("aac_decoder_create") || lower.contains("wg_transform_create: failed"))
+            sb.append("\u2192 The game tried to play a video (MP4: H.264 / AAC sound) and this Wine can't play it.\n   Some games wait for the video forever. Find the game's video files (.mp4 / .usm / .wmv,\n   often in a folder named movie or video) and rename them (add .off at the end), so the game skips them.\n");
         if (lower.contains("c0000005"))
             sb.append("\u2192 The game crashed (access violation). Try Box64 Preset: Stability or Compatibility.\n");
         if (lower.contains("is incomplete, driver bug"))
@@ -5940,10 +5942,21 @@ public abstract class WindroidTurbo {
         }
         catch (Throwable e) {}
 
+        // tell Android "a game is LOADING" right away: phones give a loading boost
+        // (and Infinix XArena its game mode) while Wine and the game start;
+        // after 3 minutes it becomes normal gameplay
         if (Build.VERSION.SDK_INT >= 33) {
             try {
-                android.app.GameManager gm = activity.getSystemService(android.app.GameManager.class);
-                if (gm != null) gm.setGameState(new android.app.GameState(false, android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE));
+                final android.app.GameManager gm = activity.getSystemService(android.app.GameManager.class);
+                if (gm != null) {
+                    gm.setGameState(new android.app.GameState(true, android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE));
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        try {
+                            if (running) gm.setGameState(new android.app.GameState(false, android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE));
+                        }
+                        catch (Throwable e) {}
+                    }, 180000);
+                }
             }
             catch (Throwable e) {}
         }
