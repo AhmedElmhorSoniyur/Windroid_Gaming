@@ -5535,7 +5535,7 @@ public abstract class WindroidGameDB {
     private static final String ASSET = "windroid/game_settings.json";
     private static final String[] KEYS = {"screenSize", "graphicsDriver", "graphicsDriverConfig", "dxwrapper", "dxwrapperConfig",
         "audioDriver", "audioDriverConfig", "forceFullscreen", "wincomponents", "envVars", "box64Preset", "controlsProfile",
-        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos"};
+        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion"};
 
     public static File localFile() {
         File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Windroid");
@@ -5617,7 +5617,7 @@ public abstract class WindroidGameDB {
             settings.put("wincomponents", shortcut.getExtra("wincomponents", c.getWinComponents()));
             settings.put("box64Preset", shortcut.getExtra("box64Preset", c.getBox64Preset()));
             for (String k : new String[]{"forceFullscreen", "envVars", "controlsProfile", "dinputMapperType", "preferredInputApi", "execArgs",
-                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos"}) {
+                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion"}) {
                 String value = shortcut.getExtra(k);
                 if (!value.isEmpty()) settings.put(k, value);
             }
@@ -5736,6 +5736,53 @@ public abstract class WindroidGameDB {
             showVideos.run();
         });
         card.addView(videos, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Box64 version for this game (the translator of the game's code)
+        final Button box64 = new Button(context);
+        final Runnable showBox64 = () -> {
+            String v = shortcut.getExtra(WindroidTurbo.KEY_BOX64_VERSION);
+            box64.setText("\uD83E\uDDE9 Box64 version: " + (v.isEmpty() ? "same as Settings" : v));
+        };
+        showBox64.run();
+        box64.setAllCaps(false);
+        box64.setOnClickListener((v) -> {
+            final String[] versions = {"", com.winlator.core.DefaultVersion.BOX64, "0.4.4"};
+            final String[] names = {"Same as Settings", "0.3.6 (Winlator, tested)", "0.4.4 (new: faster from the 2nd start)"};
+            String current = shortcut.getExtra(WindroidTurbo.KEY_BOX64_VERSION);
+            int checked = 0;
+            for (int i = 0; i < versions.length; i++) if (versions[i].equals(current)) checked = i;
+            new android.app.AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("\uD83E\uDDE9 Box64 version for " + shortcut.name)
+                .setSingleChoiceItems(names, checked, (d, which) -> {
+                    shortcut.putExtra(WindroidTurbo.KEY_BOX64_VERSION, versions[which].isEmpty() ? null : versions[which]);
+                    shortcut.saveData();
+                    showBox64.run();
+                    d.dismiss();
+                })
+                .show();
+        });
+        card.addView(box64, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Windows version for this game
+        final Button windows = new Button(context);
+        final Runnable showWindows = () -> windows.setText("\uD83E\uDE9F Windows version: " + WindroidTurbo.winName(shortcut));
+        showWindows.run();
+        windows.setAllCaps(false);
+        windows.setOnClickListener((v) -> {
+            String current = shortcut.getExtra(WindroidTurbo.KEY_WIN_VERSION);
+            int checked = 0;
+            for (int i = 0; i < WindroidTurbo.WIN_VERSIONS.length; i++) if (WindroidTurbo.WIN_VERSIONS[i].equals(current)) checked = i;
+            new android.app.AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("\uD83E\uDE9F Windows version for " + shortcut.name)
+                .setSingleChoiceItems(WindroidTurbo.WIN_NAMES, checked, (d, which) -> {
+                    shortcut.putExtra(WindroidTurbo.KEY_WIN_VERSION, WindroidTurbo.WIN_VERSIONS[which].isEmpty() ? null : WindroidTurbo.WIN_VERSIONS[which]);
+                    shortcut.saveData();
+                    showWindows.run();
+                    d.dismiss();
+                })
+                .show();
+        });
+        card.addView(windows, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.bottomMargin = Math.round(8 * density);
@@ -6103,6 +6150,31 @@ public abstract class WindroidTurbo {
         return new long[]{ticks, rss};
     }
 
+    // ------------------------------------------------------------- Box64 version / Windows version (per game)
+    public static final String KEY_BOX64_VERSION = "box64Version";
+    public static final String KEY_WIN_VERSION = "windroidWinVersion";
+    public static final String[] WIN_VERSIONS = {"", "win98", "winxp", "win7", "win10"};
+    public static final String[] WIN_NAMES = {"Same as the computer", "Windows 98 (very old games)", "Windows XP (old games)", "Windows 7", "Windows 10"};
+    private static volatile String box64Override = null;
+
+    // called when a game (or the computer) starts
+    public static void setGame(Shortcut shortcut) {
+        String v = shortcut != null ? shortcut.getExtra(KEY_BOX64_VERSION) : "";
+        box64Override = v.isEmpty() ? null : v;
+        if (box64Override != null) WindroidDebugLogs.note("Box64 version for this game: " + box64Override);
+    }
+
+    // Box64 version used now: the game's own, else the one in Settings
+    public static String box64Version(String settingsVersion) {
+        return box64Override != null ? box64Override : settingsVersion;
+    }
+
+    public static String winName(Shortcut shortcut) {
+        String v = shortcut.getExtra(KEY_WIN_VERSION);
+        for (int i = 0; i < WIN_VERSIONS.length; i++) if (WIN_VERSIONS[i].equals(v)) return WIN_NAMES[i];
+        return WIN_NAMES[0];
+    }
+
     // ------------------------------------------------------------- game videos off (per game)
     public static final String KEY_NO_VIDEOS = "windroidNoVideos";
 
@@ -6123,6 +6195,14 @@ public abstract class WindroidTurbo {
             for (String dll : new String[]{"mfplat", "mfreadwrite", "mf"}) registry.removeValue(key, dll);
             if (videosOff(shortcut)) registry.setStringValue(key, "winegstreamer", "");
             else registry.removeValue(key, "winegstreamer");
+            // Windows version for this game only (Wine: AppDefaults\<game.exe>\Version)
+            String appKey = "Software\\Wine\\AppDefaults\\" + exe;
+            String win = shortcut.getExtra(KEY_WIN_VERSION);
+            if (win.isEmpty()) registry.removeValue(appKey, "Version");
+            else {
+                registry.setStringValue(appKey, "Version", win);
+                WindroidDebugLogs.note("Windows version for this game: " + win);
+            }
         }
         catch (Throwable e) {}
         if (videosOff(shortcut)) WindroidDebugLogs.note("game videos OFF for " + exe);
@@ -6351,7 +6431,14 @@ def patch_turbo():
          "        taskAffinityMaskWoW64 = (short)mask;\n"
          "    }\n"),
     ])
+    edit(os.path.join(java, "xenvironment", "components", "GuestProgramLauncherComponent.java"), [
+        ('        String box64Version = preferences.getString("box64_version", DefaultVersion.BOX64);\n',
+         '        String box64Version = com.winlator.core.WindroidTurbo.box64Version(preferences.getString("box64_version", DefaultVersion.BOX64));\n'),
+    ])
     edit(os.path.join(java, "XServerDisplayActivity.java"), [
+        ("            graphicsDriver = container.getGraphicsDriver();\n",
+         "            com.winlator.core.WindroidTurbo.setGame(shortcut);   // per-game Box64 version\n"
+         "            graphicsDriver = container.getGraphicsDriver();\n"),
         ("                win32AppWorkarounds.applyStartupWorkarounds(!shortcut.wmClass.isEmpty() ? shortcut.wmClass : shortcut.path);\n",
          "                win32AppWorkarounds.applyStartupWorkarounds(!shortcut.wmClass.isEmpty() ? shortcut.wmClass : shortcut.path);\n"
          "                com.winlator.core.WindroidTurbo.onLaunch(this, shortcut, win32AppWorkarounds, dxwrapperConfig, graphicsDriverConfig);\n"
@@ -8045,7 +8132,7 @@ def patch_preloader():
 #     DynaCache: Box64 keeps the x86 code it already translated on the
 #     phone (~/.cache/box64, compressed, 2 GB max), so a game starts much
 #     faster from the 2nd time. Winlator 11.0 has Box64 0.3.6 (no cache).
-#     0.4.4 becomes the default; 0.3.6 stays in Settings > Box64 Version.
+#     0.3.6 stays the default; 0.4.4 is in Settings > Box64 Version.
 #     If the build fails, Windroid keeps 0.3.6 and the APK is still made.
 # ---------------------------------------------------------------------
 BOX64_VERSION = "0.4.4"
@@ -8066,6 +8153,9 @@ def build_box64():
     build = os.path.join(src, "build")
     os.makedirs(build)
     run(["cmake", "..", "-DARM64=ON", "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+         # Android's kernel sends signals a bit differently from desktop Linux:
+         # without this Box64 dies at once on a phone (Box64 docs: Termux / PRoot)
+         "-DBAD_SIGNAL=ON",
          "-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64",
          "-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc", "-DCMAKE_ASM_COMPILER=aarch64-linux-gnu-gcc",
          # the same loader / library place as Winlator's own Box64 (set when linking:
@@ -8104,20 +8194,18 @@ def patch_box64():
     with open(os.path.join(MAIN, "assets", "box64", f"box64-{BOX64_VERSION}.tzst"), "wb") as f:
         f.write(data)
     core = os.path.join(MAIN, "java", "com", "winlator", "core")
+    # 0.3.6 (Winlator's own, tested) stays the default; 0.4.4 is chosen in
+    # Settings > Box64 Version until it is proven on phones
     edit(os.path.join(core, "GeneralComponents.java"), [(
         "items = new String[]{DefaultVersion.BOX64};",
-        'items = new String[]{DefaultVersion.BOX64, "0.3.6"};',
-    )])
-    edit(os.path.join(core, "DefaultVersion.java"), [(
-        'public static final String BOX64 = "0.3.6";',
-        f'public static final String BOX64 = "{BOX64_VERSION}";',
+        f'items = new String[]{{DefaultVersion.BOX64, "{BOX64_VERSION}"}};',
     )])
     edit(os.path.join(MAIN, "java", "com", "winlator", "contentdialog", "AboutDialog.java"), [(
         '                "Windroid Gaming by Ahmed Elmhor - Made in Egypt",\n',
         '                "Windroid Gaming by Ahmed Elmhor - Made in Egypt",\n'
         f'                "Box64 {BOX64_VERSION} by ptitSeb (<a href=\\"https://github.com/ptitSeb/box64\\">github.com/ptitSeb/box64</a>)",\n',
     )])
-    log(f"Box64 {BOX64_VERSION} built (DynaCache: translated code kept on the phone) - default, 0.3.6 still in Settings")
+    log(f"Box64 {BOX64_VERSION} built (DynaCache) - choose it in Settings > Box64 Version (0.3.6 stays the default)")
 
 
 # ---------------------------------------------------------------------
