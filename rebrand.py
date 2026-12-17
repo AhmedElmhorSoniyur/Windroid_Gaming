@@ -1236,7 +1236,33 @@ public abstract class WindroidDebugLogs {
         if (!hints.isEmpty()) sb.append("============ HINTS ============\n").append(hints).append("\n");
         sb.append("====== IMPORTANT ERRORS ======\n");
         sb.append(importantCount > 0 ? important.toString() : "(none - only usually harmless messages)\n");
-        sb.append("\n========== FULL LOG ==========\n");
+        // where the game stopped: the last lines that are not DXVK info
+        ArrayList<String> tail = new ArrayList<>();
+        for (String line : content.split("\n")) {
+            if (line.trim().isEmpty() || category(line) == 0) continue;
+            tail.add(line);
+            if (tail.size() > 25) tail.remove(0);
+        }
+        sb.append("\n====== LAST LINES (where it stopped) ======\n");
+        for (String line : tail) sb.append(line).append("\n");
+        sb.append("\n========== FULL LOG (DXVK info lines left out, Share = full file) ==========\n");
+        return sb.toString();
+    }
+
+    // the log without the hundreds of DXVK "info:" lines (they are only device details)
+    private static String compact(String log) {
+        StringBuilder sb = new StringBuilder();
+        boolean versionShown = false;
+        for (String line : log.split("\n")) {
+            if (category(line) == 0) {
+                if (!versionShown && (line.contains("DXVK: v") || line.contains("DXVK-Sarek: v"))) {
+                    sb.append(line).append("\n");
+                    versionShown = true;
+                }
+                continue;
+            }
+            sb.append(line).append("\n");
+        }
         return sb.toString();
     }
 
@@ -1268,7 +1294,7 @@ public abstract class WindroidDebugLogs {
 
     private static void showSession(final Activity activity, final File file) {
         final String log = readFile(file);
-        final String content = summarize(file, log) + log;
+        final String content = summarize(file, log) + compact(log);
         TextView textView = new TextView(activity);
         textView.setText(content);
         textView.setTextColor(0xff202020);        // dark text: the dialog is white
@@ -1413,12 +1439,17 @@ def patch_file_manager():
     # Wine's own desktop with the icons in a row)
     edit(os.path.join(java, "XServerDisplayActivity.java"), [(
         "                if (!winStarted[0] && !window.getClassName().isEmpty() && window.getHeight() > 1) {\n",
-        "                if (!winStarted[0] && !window.getClassName().isEmpty() && window.getHeight() > 1 && com.winlator.core.WindroidDesktop.isStartWindow(window.getClassName())) {\n",
+        "                if (!winStarted[0] && !window.getClassName().isEmpty() && window.getHeight() > 1 && com.winlator.core.WindroidDesktop.isStartWindow(window.getClassName())) {\n"
+        "                    com.winlator.core.WindroidDesktop.removeCover();\n",
+    ), (
+        "        rootView.addView(xServerView);\n",
+        "        rootView.addView(xServerView);\n"
+        "        com.winlator.core.WindroidDesktop.addCover(this, rootView, shortcut == null && !getIntent().hasExtra(\"exec_path\"));\n",
     ), (
         "        preloaderDialog.show(R.string.starting_up);\n",
         "        preloaderDialog.show(R.string.starting_up);\n"
         "        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {\n"
-        "            if (com.winlator.core.WindroidDesktop.isWaiting()) preloaderDialog.close();\n"
+        "            if (com.winlator.core.WindroidDesktop.isWaiting()) { preloaderDialog.close(); com.winlator.core.WindroidDesktop.removeCover(); }\n"
         "        }, 45000);\n",
     )])
     log("computer starts with the Windroid desktop (closing the file manager keeps it running)")
@@ -1734,6 +1765,27 @@ public abstract class WindroidDesktop {
 
     public static boolean isWaiting() {
         return waitForDesktop;
+    }
+
+    // a black cover over the X screen: Wine's own desktop (icons in a row)
+    // is never seen, the Windroid desktop shows up first
+    private static android.view.View cover;
+
+    public static void addCover(android.app.Activity activity, android.widget.FrameLayout root, boolean computer) {
+        if (!computer) return;
+        cover = new android.view.View(activity);
+        cover.setBackgroundColor(0xff000000);
+        cover.setClickable(true);
+        root.addView(cover, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        cover.postDelayed(WindroidDesktop::removeCover, 45000);
+    }
+
+    public static void removeCover() {
+        final android.view.View v = cover;
+        cover = null;
+        if (v != null) v.post(() -> {
+            if (v.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup)v.getParent()).removeView(v);
+        });
     }
 
     // the computer: hide "Starting up..." when windesk.exe is on screen (45 s at most)
@@ -5873,9 +5925,10 @@ public abstract class WindroidTurbo {
         // keep decoded textures (BC1..BC7) on disk: the 2nd load of a level is much faster
         if (graphicsDriverConfig != null) graphicsDriverConfig.put("imageCacheSize", "1024");
 
-        final String startText = "\u26A1 Turbo ON: " + coresFor(percent) + " of " + coreCount() + " cores (" + percent + "%), " + ram + " GB for the game";
-        activity.runOnUiThread(() -> AppUtils.showToast(activity, startText));
-        startNotification(activity, startText, shortcut);
+        final String startText = "\u26A1 \u0627\u0644\u0627\u0633\u062A\u062D\u0648\u0627\u0630 \u0639\u0644\u0649 \u0645\u0648\u0627\u0631\u062F \u0627\u0644\u062C\u0647\u0627\u0632";   // الاستحواذ على موارد الجهاز
+        final String gameText = "\u0625\u0639\u062F\u0627\u062F\u0627\u062A \u062E\u0627\u0635\u0629 \u0628\u0640 " + shortcut.name;   // إعدادات خاصة بـ <game>
+        activity.runOnUiThread(() -> AppUtils.showToast(activity, startText + "\n" + gameText));
+        startNotification(activity, startText, gameText, shortcut);
 
         activity.runOnUiThread(() -> activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
 
@@ -5920,14 +5973,14 @@ public abstract class WindroidTurbo {
                     if (!running) return;
                     if (hintSession == null) {
                         startHint(activity, exe);
-                        if (hintSession == null && ++tries[0] < 12) handler.postDelayed(this, 10000);
+                        if (hintSession == null && ++tries[0] < 40) handler.postDelayed(this, 3000);
                         else if (hintSession != null) handler.postDelayed(this, 200);
                         return;
                     }
                     reportHint();
                     handler.postDelayed(this, 200);
                 }
-            }, 15000);
+            }, 3000);
         }
     }
 
@@ -5935,7 +5988,7 @@ public abstract class WindroidTurbo {
     private static final int NOTIFICATION_ID = 7001;
     private static Context notificationContext;
 
-    private static void startNotification(final Activity activity, final String title, final Shortcut shortcut) {
+    private static void startNotification(final Activity activity, final String title, final String gameText, final Shortcut shortcut) {
         try {
             final Context context = activity.getApplicationContext();
             notificationContext = context;
@@ -5945,6 +5998,7 @@ public abstract class WindroidTurbo {
             final String exe = new File(shortcut.path != null ? shortcut.path.replace('\\', '/') : "").getName().toLowerCase(Locale.ENGLISH);
             final Handler handler = new Handler(Looper.getMainLooper());
             final long[] last = {0, 0};   // game cpu ticks, time
+            final int coresUsed = coresFor(cpuPercent(shortcut));
             handler.post(new Runnable() {
                 @Override
                 public void run() {
@@ -5955,15 +6009,16 @@ public abstract class WindroidTurbo {
                     if (last[1] > 0 && now > last[1]) {
                         // ticks are 1/100 s; 100% = all cores busy
                         double busy = (usage[0] - last[0]) * 10.0 / (now - last[1]) / coreCount() * 100.0;
-                        cpu = String.format(Locale.ENGLISH, "game CPU %d%%  \u2022  ", Math.round(Math.max(0, Math.min(100, busy))));
+                        cpu = String.format(Locale.ENGLISH, "CPU %d%%  \u2022  ", Math.round(Math.max(0, Math.min(100, busy))));
                     }
                     last[0] = usage[0];
                     last[1] = now;
-                    String text = cpu + "game RAM " + gb(usage[1]) + " GB  \u2022  free " + gb(freeRam(context)) + " GB";
+                    String text = cpu + "RAM " + gb(usage[1]) + " GB  \u2022  " + coresUsed + " cores  \u2022  free " + gb(freeRam(context)) + " GB";
                     android.app.Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new android.app.Notification.Builder(context, "windroid_turbo") : new android.app.Notification.Builder(context);
                     b.setSmallIcon(android.R.drawable.ic_media_ff)
                      .setContentTitle(title)
-                     .setContentText(text)
+                     .setContentText(gameText)
+                     .setStyle(new android.app.Notification.BigTextStyle().bigText(gameText + "\n" + text))
                      .setOngoing(true)
                      .setOnlyAlertOnce(true);
                     try {
@@ -6003,8 +6058,16 @@ public abstract class WindroidTurbo {
     public static void stop() {
         running = false;
         try {
-            if (notificationContext != null)
-                ((android.app.NotificationManager)notificationContext.getSystemService(Context.NOTIFICATION_SERVICE)).cancel(NOTIFICATION_ID);
+            if (notificationContext != null) {
+                // تم إعادة الوضع الافتراضي (closes by itself after a few seconds)
+                android.app.NotificationManager nm = (android.app.NotificationManager)notificationContext.getSystemService(Context.NOTIFICATION_SERVICE);
+                android.app.Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new android.app.Notification.Builder(notificationContext, "windroid_turbo") : new android.app.Notification.Builder(notificationContext);
+                b.setSmallIcon(android.R.drawable.ic_media_pause)
+                 .setContentTitle("\u062A\u0645 \u0625\u0639\u0627\u062F\u0629 \u0627\u0644\u0648\u0636\u0639 \u0627\u0644\u0627\u0641\u062A\u0631\u0627\u0636\u064A")
+                 .setAutoCancel(true);
+                if (Build.VERSION.SDK_INT >= 26) b.setTimeoutAfter(5000);
+                nm.notify(NOTIFICATION_ID, b.build());
+            }
         }
         catch (Throwable e) {}
         try {
@@ -7825,6 +7888,9 @@ def patch_vortek_bc7():
         # big textures are cut in 8 parts, one per core (was 4)
         ("    int numTasks = height >= 512 ? 4 : (height >= 128 ? 2 : 1);\n",
          "    int numTasks = height >= 1024 ? 8 : (height >= 512 ? 4 : (height >= 128 ? 2 : 1));\n"),
+    ])
+    edit(os.path.join(vortek, "src", "texture_decoder.c"), [
+        ("#define CACHE_MIN_IMAGE_WIDTH 1024\n", "#define CACHE_MIN_IMAGE_WIDTH 512\n"),
     ])
     edit(os.path.join(vortek, "src", "vk_context.c"), [
         ("    context->threadPool = ThreadPool_init(4);\n",
