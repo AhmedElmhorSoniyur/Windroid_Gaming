@@ -902,7 +902,8 @@ public abstract class WindroidDebugLogs {
     public static final String PREF_KEY = "windroid_debug_logs";
     private static final int MAX_SESSIONS = 30;
     private static final long MAX_SESSION_BYTES = 2 * 1024 * 1024;
-    private static final String[] ERROR_MARKERS = {"info:", "warn:", "err:", "error", "exception", "fatal", "failed", "crash", "segfault", "sigsegv", "unhandled", "not found", "cannot"};
+    private static final String[] ERROR_MARKERS = {"info:", "warn:", "err:", "error", "exception", "fatal", "failed", "crash", "segfault", "sigsegv", "sigill", "sigbus", "unhandled", "not found", "cannot",
+        "box64 ", "[box64]", "dynarec", "killed", "aborted", "signal "};
 
     // ------------------------------------------------------------- folder
     public static File getDir(Context context) {
@@ -6164,6 +6165,12 @@ public abstract class WindroidTurbo {
         if (box64Override != null) WindroidDebugLogs.note("Box64 version for this game: " + box64Override);
     }
 
+    // a game set to its own Box64 version, with Debug Logs on: Box64 tells
+    // in the log why it stops (banner, loading, crash details)
+    public static boolean box64Testing(Context context) {
+        return box64Override != null && androidx.preference.PreferenceManager.getDefaultSharedPreferences(context).getBoolean(WindroidDebugLogs.PREF_KEY, false);
+    }
+
     // Box64 version used now: the game's own, else the one in Settings
     public static String box64Version(String settingsVersion) {
         return box64Override != null ? box64Override : settingsVersion;
@@ -6434,6 +6441,13 @@ def patch_turbo():
     edit(os.path.join(java, "xenvironment", "components", "GuestProgramLauncherComponent.java"), [
         ('        String box64Version = preferences.getString("box64_version", DefaultVersion.BOX64);\n',
          '        String box64Version = com.winlator.core.WindroidTurbo.box64Version(preferences.getString("box64_version", DefaultVersion.BOX64));\n'),
+        ('        envVars.put("BOX64_UNITYPLAYER", "0");\n',
+         '        envVars.put("BOX64_UNITYPLAYER", "0");\n'
+         '        if (box64Logs == 0 && com.winlator.core.WindroidTurbo.box64Testing(context)) {\n'
+         '            envVars.put("BOX64_NOBANNER", "0");\n'
+         '            envVars.put("BOX64_LOG", "1");\n'
+         '            envVars.put("BOX64_SHOWSEGV", "1");\n'
+         '        }\n'),
     ])
     edit(os.path.join(java, "XServerDisplayActivity.java"), [
         ("            graphicsDriver = container.getGraphicsDriver();\n",
