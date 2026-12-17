@@ -8040,6 +8040,86 @@ def patch_preloader():
 
 
 # ---------------------------------------------------------------------
+# 27) Box64 0.4.4 (built from source during the build)
+#     DynaCache: Box64 keeps the x86 code it already translated on the
+#     phone (~/.cache/box64, compressed, 2 GB max), so a game starts much
+#     faster from the 2nd time. Winlator 11.0 has Box64 0.3.6 (no cache).
+#     0.4.4 becomes the default; 0.3.6 stays in Settings > Box64 Version.
+#     If the build fails, Windroid keeps 0.3.6 and the APK is still made.
+# ---------------------------------------------------------------------
+BOX64_VERSION = "0.4.4"
+BOX64_REPO = "https://github.com/ptitSeb/box64"
+
+
+def build_box64():
+    import shutil, tarfile, tempfile
+    def run(cmd, **kw):
+        log("  $ " + " ".join(cmd))
+        subprocess.run(cmd, check=True, **kw)
+    if not shutil.which("aarch64-linux-gnu-gcc"):
+        sudo = [] if os.geteuid() == 0 else ["sudo"]
+        run(sudo + ["apt-get", "install", "-y", "-q", "gcc-aarch64-linux-gnu"], stdout=subprocess.DEVNULL)
+    work = tempfile.mkdtemp(prefix="box64-")
+    src = os.path.join(work, "box64")
+    run(["git", "clone", "-q", "--depth", "1", "--branch", "v" + BOX64_VERSION, BOX64_REPO, src])
+    build = os.path.join(src, "build")
+    os.makedirs(build)
+    run(["cmake", "..", "-DARM64=ON", "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+         "-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64",
+         "-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc", "-DCMAKE_ASM_COMPILER=aarch64-linux-gnu-gcc",
+         # the same loader / library place as Winlator's own Box64 (set when linking:
+         # changing it afterwards with patchelf breaks this big binary)
+         "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--dynamic-linker=/data/data/com.windroid/files/rootfs/lib/ld-linux-aarch64.so.1 "
+         "-Wl,-rpath,/data/data/com.windroid/files/rootfs/lib"],
+        cwd=build, stdout=subprocess.DEVNULL)
+    run(["make", f"-j{os.cpu_count() or 2}"], cwd=build, stdout=subprocess.DEVNULL)
+    binary = os.path.join(work, "box64.bin")
+    run(["aarch64-linux-gnu-strip", "-o", binary, os.path.join(build, "box64")])
+    out = io.BytesIO()
+    tar = tarfile.open(fileobj=out, mode="w", format=tarfile.GNU_FORMAT)
+    for d in ("./", "./usr/", "./usr/local/", "./usr/local/bin/"):
+        info = tarfile.TarInfo(d)
+        info.type, info.mode = tarfile.DIRTYPE, 0o755
+        tar.addfile(info)
+    with open(binary, "rb") as f:
+        payload = f.read()
+    info = tarfile.TarInfo("./usr/local/bin/box64")
+    info.size, info.mode = len(payload), 0o755
+    tar.addfile(info, io.BytesIO(payload))
+    tar.close()
+    shutil.rmtree(work, ignore_errors=True)
+    return subprocess.run(["zstd", "-q", "-19", "-T0", "-c"], input=out.getvalue(), stdout=subprocess.PIPE, check=True).stdout
+
+
+def patch_box64():
+    if os.environ.get("WINDROID_SKIP_BOX64"):
+        log("Box64 0.4.4 skipped (WINDROID_SKIP_BOX64)")
+        return
+    try:
+        data = build_box64()
+    except Exception as e:
+        log(f"WARNING: Box64 {BOX64_VERSION} could not be built ({e}) - keeping Box64 0.3.6")
+        return
+    with open(os.path.join(MAIN, "assets", "box64", f"box64-{BOX64_VERSION}.tzst"), "wb") as f:
+        f.write(data)
+    core = os.path.join(MAIN, "java", "com", "winlator", "core")
+    edit(os.path.join(core, "GeneralComponents.java"), [(
+        "items = new String[]{DefaultVersion.BOX64};",
+        'items = new String[]{DefaultVersion.BOX64, "0.3.6"};',
+    )])
+    edit(os.path.join(core, "DefaultVersion.java"), [(
+        'public static final String BOX64 = "0.3.6";',
+        f'public static final String BOX64 = "{BOX64_VERSION}";',
+    )])
+    edit(os.path.join(MAIN, "java", "com", "winlator", "contentdialog", "AboutDialog.java"), [(
+        '                "Windroid Gaming by Ahmed Elmhor - Made in Egypt",\n',
+        '                "Windroid Gaming by Ahmed Elmhor - Made in Egypt",\n'
+        f'                "Box64 {BOX64_VERSION} by ptitSeb (<a href=\\"https://github.com/ptitSeb/box64\\">github.com/ptitSeb/box64</a>)",\n',
+    )])
+    log(f"Box64 {BOX64_VERSION} built (DynaCache: translated code kept on the phone) - default, 0.3.6 still in Settings")
+
+
+# ---------------------------------------------------------------------
 if __name__ == "__main__":
     patch_gradle()
     patch_names()
@@ -8070,4 +8150,5 @@ if __name__ == "__main__":
     patch_vortek_bc7()
     patch_preloader()
     patch_game_tabs()
+    patch_box64()
     log("done - Windroid Gaming is ready to build")
