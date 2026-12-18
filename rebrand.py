@@ -6068,8 +6068,38 @@ public abstract class WindroidTurbo {
         if (ramGB(shortcut) >= 3 && !envVars.has("WINE_LARGE_ADDRESS_AWARE")) envVars.put("WINE_LARGE_ADDRESS_AWARE", "1");
     }
 
+    // the decoded-texture store, for every game (not only Turbo): as big as the
+    // phone allows, up to 4 GB (Winlator: 256 MB, PES 2021 filled it at once)
+    private static void textureStore(Activity activity, KeyValueSet graphicsDriverConfig) {
+        if (graphicsDriverConfig == null) return;
+        long freeMB = 0;
+        try {
+            android.os.StatFs fs = new android.os.StatFs(activity.getCacheDir().getPath());
+            freeMB = fs.getAvailableBytes() >> 20;
+        }
+        catch (Throwable e) {}
+        long cacheMB = Math.max(256, Math.min(4096, freeMB / 2));
+        graphicsDriverConfig.put("imageCacheSize", String.valueOf(cacheMB));
+        WindroidDebugLogs.note("texture store up to " + cacheMB + " MB (phone storage free " + freeMB + " MB)");
+    }
+
+    // Exit from the side menu: Windows programs are closed the normal way first,
+    // so Box64 writes its translations (DynaCache) to the phone; a hard stop
+    // (or a crash) loses them
+    public static void exitCleanly(final Activity activity, com.winlator.winhandler.WinHandler winHandler, final Runnable exit) {
+        try {
+            AppUtils.showToast(activity, "Saving translations...");
+            winHandler.exec("wineboot -e -f");
+            new Handler(Looper.getMainLooper()).postDelayed(exit, 6000);
+        }
+        catch (Throwable e) {
+            exit.run();
+        }
+    }
+
     public static void onLaunch(final Activity activity, final Shortcut shortcut, Win32AppWorkarounds workarounds,
                                 KeyValueSet dxwrapperConfig, KeyValueSet graphicsDriverConfig) {
+        textureStore(activity, graphicsDriverConfig);
         if (!isOn(shortcut)) return;
         running = true;
         final int percent = cpuPercent(shortcut);
@@ -6090,17 +6120,7 @@ public abstract class WindroidTurbo {
         if (graphicsDriverConfig != null && (graphicsDriverConfig.get("maxDeviceMemory").isEmpty() || graphicsDriverConfig.get("maxDeviceMemory").equals("0")))
             graphicsDriverConfig.put("maxDeviceMemory", vram);
         // keep decoded textures (BC1..BC7) on disk: the 2nd load of a level is much faster
-        if (graphicsDriverConfig != null) {
-            long freeMB = 0;
-            try {
-                android.os.StatFs fs = new android.os.StatFs(activity.getCacheDir().getPath());
-                freeMB = fs.getAvailableBytes() >> 20;
-            }
-            catch (Throwable e) {}
-            long cacheMB = Math.max(1024, Math.min(4096, freeMB / 2));
-            graphicsDriverConfig.put("imageCacheSize", String.valueOf(cacheMB));
-            WindroidDebugLogs.note("turbo texture store " + cacheMB + " MB (phone storage free " + freeMB + " MB)");
-        }
+
 
         final String startText = "\u26A1 \u062C\u0627\u0631\u064A \u062A\u0634\u063A\u064A\u0644 \u0648\u0636\u0639 \u0627\u0644\u0623\u0644\u0639\u0627\u0628 \u0627\u0644\u062E\u0627\u0635";   // جاري تشغيل وضع الألعاب الخاص
         final String gameText = shortcut.name;
@@ -6536,6 +6556,12 @@ def patch_turbo():
          '        String box64Version = com.winlator.core.WindroidTurbo.box64Version(preferences.getString("box64_version", DefaultVersion.BOX64));\n'),
         ('        envVars.put("BOX64_UNITYPLAYER", "0");\n',
          '        envVars.put("BOX64_UNITYPLAYER", "0");\n'
+         '        // Windroid: keep translated code on the phone (Box64 0.4+, ignored by 0.3.6)\n'
+         '        File windroidDynaCache = new File(environment.getRootFS().getRootDir(), "home/xuser/.cache/box64");\n'
+         '        windroidDynaCache.mkdirs();\n'
+         '        envVars.put("BOX64_DYNACACHE", "1");\n'
+         '        envVars.put("BOX64_DYNACACHE_FOLDER", windroidDynaCache.getPath());\n'
+         '        envVars.put("BOX64_DYNACACHE_LIMIT", "2048");\n'
          '        if (box64Logs == 0 && com.winlator.core.WindroidTurbo.box64Testing(context)) {\n'
          '            envVars.put("BOX64_NOBANNER", "0");\n'
          '            envVars.put("BOX64_TRACE_FILE", "stderr");   // unbuffered: nothing lost if Box64 crashes\n'
@@ -6567,6 +6593,8 @@ def patch_turbo():
          "            com.winlator.core.WindroidTurbo.envVars(shortcut, envVars);\n"),
         ("            guestProgramLauncherComponent.setBox64Preset(shortcut != null ? shortcut.getExtra(\"box64Preset\", container.getBox64Preset()) : container.getBox64Preset());\n",
          "            guestProgramLauncherComponent.setBox64Preset(com.winlator.core.WindroidTurbo.box64Preset(shortcut, shortcut != null ? shortcut.getExtra(\"box64Preset\", container.getBox64Preset()) : container.getBox64Preset()));\n"),
+        ("            case R.id.menu_item_exit:\n                exit();\n",
+         "            case R.id.menu_item_exit:\n                com.winlator.core.WindroidTurbo.exitCleanly(this, winHandler, this::exit);\n"),
         ("    protected void onDestroy() {\n        winHandler.stop();\n",
          "    protected void onDestroy() {\n        com.winlator.core.WindroidTurbo.stop();\n        winHandler.stop();\n"),
     ])
