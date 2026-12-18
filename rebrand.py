@@ -5629,7 +5629,7 @@ public abstract class WindroidGameDB {
     private static final String ASSET = "windroid/game_settings.json";
     private static final String[] KEYS = {"screenSize", "graphicsDriver", "graphicsDriverConfig", "dxwrapper", "dxwrapperConfig",
         "audioDriver", "audioDriverConfig", "forceFullscreen", "wincomponents", "envVars", "box64Preset", "controlsProfile",
-        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion"};
+        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16"};
 
     public static File localFile() {
         File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Windroid");
@@ -5711,7 +5711,7 @@ public abstract class WindroidGameDB {
             settings.put("wincomponents", shortcut.getExtra("wincomponents", c.getWinComponents()));
             settings.put("box64Preset", shortcut.getExtra("box64Preset", c.getBox64Preset()));
             for (String k : new String[]{"forceFullscreen", "envVars", "controlsProfile", "dinputMapperType", "preferredInputApi", "execArgs",
-                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion"}) {
+                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16"}) {
                 String value = shortcut.getExtra(k);
                 if (!value.isEmpty()) settings.put(k, value);
             }
@@ -6160,6 +6160,16 @@ public abstract class WindroidTurbo {
             });
             panel.addView(special);
 
+            final android.widget.CheckBox saver = new android.widget.CheckBox(context);
+            saver.setText("\uD83D\uDDDC Texture memory saver\nStadiums and players use half the RAM (colors a little less smooth)");
+            saver.setTextColor(Color.WHITE);
+            saver.setChecked(textureSaver(shortcut));
+            saver.setOnCheckedChangeListener((b, checked) -> {
+                shortcut.putExtra(KEY_TEXTURE16, checked ? "1" : null);
+                shortcut.saveData();
+            });
+            panel.addView(saver);
+
             final TextView box64Text = storeText(context, panel, "\uD83E\uDDE0 Box64 translations: ...");
             final android.widget.ProgressBar box64Bar = storeBar(context, panel);
             final TextView texText = storeText(context, panel, "\uD83D\uDDBC Decoded textures: ...");
@@ -6221,9 +6231,20 @@ public abstract class WindroidTurbo {
         return bar;
     }
 
+    public static final String KEY_TEXTURE16 = "windroidTexture16";
+
+    public static boolean textureSaver(Shortcut shortcut) {
+        return shortcut != null && "1".equals(shortcut.getExtra(KEY_TEXTURE16));
+    }
+
     public static void onLaunch(final Activity activity, final Shortcut shortcut, Win32AppWorkarounds workarounds,
                                 KeyValueSet dxwrapperConfig, KeyValueSet graphicsDriverConfig) {
         textureStore(activity, graphicsDriverConfig);
+        try {
+            android.system.Os.setenv("WINDROID_TEXTURE16", textureSaver(shortcut) ? "1" : "0", true);
+            if (textureSaver(shortcut)) WindroidDebugLogs.note("texture memory saver ON (16-bit textures, half the RAM)");
+        }
+        catch (Throwable e) {}
         if (!isOn(shortcut)) return;
         running = true;
         final int percent = cpuPercent(shortcut);
@@ -8276,6 +8297,65 @@ For more information, please refer to <https://unlicense.org>
 '''
 
 
+WINDROID_TEX16_C = r'''#define CACHE_MIN_IMAGE_WIDTH 512
+
+#include <stdlib.h>
+#include <string.h>
+
+// ---- Windroid: texture memory saver -------------------------------------
+// WINDROID_TEXTURE16=1: decoded textures are kept in 16 bits per pixel
+// (R5G6B5 without alpha, B4G4R4A4 with alpha) instead of 32: half the RAM.
+static int windroidTexture16 = -1;
+
+static bool windroidLowMemory(void) {
+    if (windroidTexture16 < 0) {
+        const char* value = getenv("WINDROID_TEXTURE16");
+        windroidTexture16 = (value && value[0] == '1') ? 1 : 0;
+    }
+    return windroidTexture16 == 1;
+}
+
+static int windroidBpp(void) {
+    return windroidLowMemory() ? 2 : 4;
+}
+
+static bool windroidHasAlpha(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+        case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+        case VK_FORMAT_BC4_UNORM_BLOCK:
+        case VK_FORMAT_BC4_SNORM_BLOCK:
+        case VK_FORMAT_BC5_UNORM_BLOCK:
+        case VK_FORMAT_BC5_SNORM_BLOCK:
+        case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+        case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+            return false;
+        default:
+            return true;
+    }
+}
+
+VkFormat TextureDecoder_decompressedFormat(VkFormat format) {
+    if (!windroidLowMemory()) return DECOMPRESSED_FORMAT;
+    return windroidHasAlpha(format) ? VK_FORMAT_B4G4R4A4_UNORM_PACK16 : VK_FORMAT_R5G6B5_UNORM_PACK16;
+}
+
+// BGRA8 (byte 0 = B, 1 = G, 2 = R, 3 = A) -> 16 bits
+static void windroidPack16(const uint8_t* src, void* dstData, int count, bool alpha) {
+    uint16_t* dst = (uint16_t*)dstData;
+    if (alpha) {
+        for (int i = 0; i < count; i++, src += 4)
+            dst[i] = (uint16_t)(((src[0] >> 4) << 12) | ((src[1] >> 4) << 8) | ((src[2] >> 4) << 4) | (src[3] >> 4));
+    }
+    else {
+        for (int i = 0; i < count; i++, src += 4)
+            dst[i] = (uint16_t)(((src[2] >> 3) << 11) | ((src[1] >> 2) << 5) | (src[0] >> 3));
+    }
+}
+// -------------------------------------------------------------------------
+'''
+
+
 def patch_vortek_bc7():
     vortek = os.path.join(MAIN, "cpp", "vortekrenderer")
     with open(os.path.join(vortek, "include", "windroid_bcdec.h"), "w", encoding="utf-8") as f:
@@ -8357,7 +8437,57 @@ def patch_vortek_bc7():
          "            *bcN = 7;\n"
          "            break;\n"),
     ])
-    log("Vortek: BC6H + BC7 textures decoded for Mali (PES 2021 and newer games)")
+    # Texture memory saver: decoded textures in 16 bits (R5G6B5 / B4G4R4A4)
+    # instead of 32 bits = half the RAM for every decoded texture (and half
+    # the store on the phone). On when WINDROID_TEXTURE16=1 (per game).
+    td = os.path.join(vortek, "src", "texture_decoder.c")
+    with open(td, encoding="utf-8") as f:
+        text = f.read()
+    def sub(old, new, count=1):
+        nonlocal text
+        if text.count(old) != count:
+            sys.exit(f"[windroid] ERROR: texture_decoder.c changed ({old[:50]})")
+        text = text.replace(old, new)
+    sub("#define CACHE_MIN_IMAGE_WIDTH 512\n", WINDROID_TEX16_C)
+    sub("    size_t size = image->width * image->height * 4;\n",
+        "    size_t size = image->width * image->height * windroidBpp();\n", 2)
+    sub('    sprintf(filename, CACHE_DIR "/%lx-%dx%d-%d.imd", hash, image->width, image->height, image->format);\n',
+        '    sprintf(filename, CACHE_DIR "/%lx-%dx%d-%d%s.imd", hash, image->width, image->height, image->format, windroidLowMemory() ? "-16" : "");\n', 2)
+    sub("            BCDecoder_decode(imageData, dstImage->decompressedData, dstImage->width, dstImage->height, bcN, isNoAlphaU, textureDecoder->threadPool);\n",
+        "            if (windroidLowMemory()) {\n"
+        "                uint8_t* full = malloc((size_t)dstImage->width * dstImage->height * 4);\n"
+        "                if (full) {\n"
+        "                    memset(full, 0, (size_t)dstImage->width * dstImage->height * 4);\n"
+        "                    BCDecoder_decode(imageData, full, dstImage->width, dstImage->height, bcN, isNoAlphaU, textureDecoder->threadPool);\n"
+        "                    windroidPack16(full, dstImage->decompressedData, dstImage->width * dstImage->height, windroidHasAlpha(dstImage->format));\n"
+        "                    free(full);\n"
+        "                }\n"
+        "            }\n"
+        "            else BCDecoder_decode(imageData, dstImage->decompressedData, dstImage->width, dstImage->height, bcN, isNoAlphaU, textureDecoder->threadPool);\n")
+    sub("    imageInfo->format = DECOMPRESSED_FORMAT;\n",
+        "    imageInfo->format = TextureDecoder_decompressedFormat(newImage->format);\n")
+    sub("        viewFormats[0] = DECOMPRESSED_FORMAT;\n",
+        "        viewFormats[0] = TextureDecoder_decompressedFormat(newImage->format);\n")
+    sub("    imageBufferInfo.size = imageInfo->extent.width * imageInfo->extent.height * 4;\n",
+        "    imageBufferInfo.size = imageInfo->extent.width * imageInfo->extent.height * windroidBpp();\n")
+    sub("    int imageSize = newImage->width * newImage->height * 4;\n",
+        "    int imageSize = newImage->width * newImage->height * windroidBpp();\n")
+    with open(td, "w", encoding="utf-8") as f:
+        f.write(text)
+    edit(os.path.join(vortek, "include", "texture_decoder.h"), [(
+        "extern bool isCompressedFormat(VkFormat format);\n",
+        "extern bool isCompressedFormat(VkFormat format);\n"
+        "extern VkFormat TextureDecoder_decompressedFormat(VkFormat format);\n",
+    )])
+    edit(os.path.join(vortek, "src", "request_handler.c"), [(
+        "        createInfo.format = DECOMPRESSED_FORMAT;\n        createInfo.subresourceRange.levelCount = 1;\n",
+        "        createInfo.format = TextureDecoder_decompressedFormat(createInfo.format);\n        createInfo.subresourceRange.levelCount = 1;\n",
+    )])
+    edit(os.path.join(vortek, "src", "vulkan_helper.c"), [(
+        "        vulkanWrapper.vkGetPhysicalDeviceFormatProperties(physicalDevice, DECOMPRESSED_FORMAT, formatProperties);\n",
+        "        vulkanWrapper.vkGetPhysicalDeviceFormatProperties(physicalDevice, TextureDecoder_decompressedFormat(format), formatProperties);\n",
+    )])
+    log("Vortek: BC6H + BC7 textures decoded for Mali (PES 2021 and newer games) + texture memory saver (16-bit)")
 
 
 # ---------------------------------------------------------------------
