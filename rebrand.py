@@ -5639,7 +5639,7 @@ public abstract class WindroidGameDB {
     private static final String ASSET = "windroid/game_settings.json";
     private static final String[] KEYS = {"screenSize", "graphicsDriver", "graphicsDriverConfig", "dxwrapper", "dxwrapperConfig",
         "audioDriver", "audioDriverConfig", "forceFullscreen", "wincomponents", "envVars", "box64Preset", "controlsProfile",
-        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16"};
+        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard"};
 
     public static File localFile() {
         File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Windroid");
@@ -5721,7 +5721,7 @@ public abstract class WindroidGameDB {
             settings.put("wincomponents", shortcut.getExtra("wincomponents", c.getWinComponents()));
             settings.put("box64Preset", shortcut.getExtra("box64Preset", c.getBox64Preset()));
             for (String k : new String[]{"forceFullscreen", "envVars", "controlsProfile", "dinputMapperType", "preferredInputApi", "execArgs",
-                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16"}) {
+                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard"}) {
                 String value = shortcut.getExtra(k);
                 if (!value.isEmpty()) settings.put(k, value);
             }
@@ -6208,25 +6208,39 @@ public abstract class WindroidTurbo {
 
     private static final int AUTOSAVE_TICKS = 30;   // 30 x 2 s = every minute
     private static volatile int watchTicks, autoSaves;
+    private static volatile boolean autosaveTold;
+    private static volatile int guardTicks;
 
     private static void startCrashWatch() {
         watching = gameExe != null;
         savedAfterCrash = false;
         watchTicks = 0;
         autoSaves = 0;
+        autosaveTold = false;
+        quietState = -1;
         if (!watching) return;
         final Handler handler = new Handler(Looper.getMainLooper());
         handler.postDelayed(new Runnable() {
             @Override
             public void run() {
                 if (!watching) return;
+                if (watchTicks == 0 && !autosaveTold) {
+                    autosaveTold = true;
+                    final boolean on = quietSave();
+                    new Thread(() -> WindroidDebugLogs.note(on
+                        ? "Box64 autosave ON: translations are written every minute (game processes now: " + gamePids(gameExe).length + ")"
+                        : "Box64 autosave OFF: needs Box64 0.4.5 (Windroid build) - now: " + (usedBox64.isEmpty() ? "unknown" : usedBox64))).start();
+                }
                 final boolean autosave = quietSave() && (++watchTicks % AUTOSAVE_TICKS == 0);
+                final boolean guard = (++guardTicks % 15 == 0);
                 new Thread(() -> {
+                    if (guard) guardTick();
                     if (!savedAfterCrash && winedbgRunning() && saveTranslations("the game crashed - its progress is kept for the next start")) savedAfterCrash = true;
                     else if (autosave && !savedAfterCrash) {
                         // every minute: Box64 writes what it translated so far, the game keeps running
                         int minute = watchTicks / AUTOSAVE_TICKS;
                         if (saveTranslations(minute == 1 || minute % 5 == 0 ? "auto, minute " + minute : null)) autoSaves++;
+                        else if (minute == 1) WindroidDebugLogs.note("Box64 autosave: the game process was not found (" + gameExe + ")");
                     }
                 }).start();
                 handler.postDelayed(this, 2000);
@@ -6275,6 +6289,16 @@ public abstract class WindroidTurbo {
                 shortcut.saveData();
             });
             panel.addView(saver);
+
+            final android.widget.CheckBox guard = new android.widget.CheckBox(context);
+            guard.setText("\uD83D\uDEE1 RAM guard\nGraphics can't eat the game's RAM; background apps are closed when RAM runs low");
+            guard.setTextColor(Color.WHITE);
+            guard.setChecked(ramGuard(shortcut));
+            guard.setOnCheckedChangeListener((b, checked) -> {
+                shortcut.putExtra(KEY_RAM_GUARD, checked ? null : "0");
+                shortcut.saveData();
+            });
+            panel.addView(guard);
 
             final TextView box64Text = storeText(context, panel, "\uD83E\uDDE0 Box64 translations: ...");
             final android.widget.ProgressBar box64Bar = storeBar(context, panel);
@@ -6345,8 +6369,61 @@ public abstract class WindroidTurbo {
         return shortcut != null && "1".equals(shortcut.getExtra(KEY_TEXTURE16));
     }
 
+    // ------------------------------------------------------------- RAM guard (per game, ON unless unticked)
+    // PES 2021 log: Windroid+GPU grew to 3.6 GB (the game was told it has 3 GB of
+    // video memory and filled it), so Android pushed the game itself out of the RAM
+    // (RAM 0.0 GB, black screen, only the commentator's voice).
+    //   1) the game is told a smaller video memory  -> it keeps fewer textures
+    //   2) the GPU heap gets a ceiling               -> it can't eat the game's RAM
+    //   3) while playing: free RAM under 0.9 GB     -> background apps are closed again
+    public static final String KEY_RAM_GUARD = "windroidRamGuard";
+    private static volatile boolean ramGuardOn;
+    private static volatile Context guardContext;
+    private static volatile long lastGuardNote;
+
+    public static boolean ramGuard(Shortcut shortcut) {
+        return shortcut != null && !"0".equals(shortcut.getExtra(KEY_RAM_GUARD));
+    }
+
+    private static void applyRamGuard(Context context, Shortcut shortcut, KeyValueSet dxwrapperConfig, KeyValueSet graphicsDriverConfig) {
+        ramGuardOn = ramGuard(shortcut);
+        guardContext = context.getApplicationContext();
+        if (!ramGuardOn) return;
+        long totalMB = totalRam(context) >> 20;
+        long vram = Math.max(768, Math.min(1536, (totalMB / 4) / 256 * 256));   // 8 GB phone -> 1.5 GB
+        long heap = vram + 768;                                                // room for Vortek's own buffers
+        if (dxwrapperConfig != null) {
+            dxwrapperConfig.put("maxDeviceMemory", String.valueOf(vram));
+            dxwrapperConfig.put("VideoMemorySize", String.valueOf(vram));
+        }
+        if (graphicsDriverConfig != null) {
+            long now = 0;
+            try {
+                now = Long.parseLong(graphicsDriverConfig.get("maxDeviceMemory").trim());
+            }
+            catch (Throwable e) {}
+            if (now <= 0 || now > heap) graphicsDriverConfig.put("maxDeviceMemory", String.valueOf(heap));
+        }
+        WindroidDebugLogs.note("RAM guard ON: the game sees " + vram + " MB video memory, GPU ceiling " + heap + " MB");
+    }
+
+    // called every 30 s by the game watcher
+    private static void guardTick() {
+        Context context = guardContext;
+        if (!ramGuardOn || context == null) return;
+        long free = freeRam(context);
+        if (free >= 900L * 1048576L) return;
+        closeBackgroundApps(context);
+        long now = System.currentTimeMillis();
+        if (now - lastGuardNote > 120000) {
+            lastGuardNote = now;
+            WindroidDebugLogs.note("RAM guard: free RAM " + gb(free) + " GB - background apps closed" + appMemory());
+        }
+    }
+
     public static void onLaunch(final Activity activity, final Shortcut shortcut, Win32AppWorkarounds workarounds,
                                 KeyValueSet dxwrapperConfig, KeyValueSet graphicsDriverConfig) {
+        applyRamGuard(activity, shortcut, dxwrapperConfig, graphicsDriverConfig);
         textureStore(activity, graphicsDriverConfig);
         try {
             android.system.Os.setenv("WINDROID_TEXTURE16", textureSaver(shortcut) ? "1" : "0", true);
@@ -6563,9 +6640,32 @@ public abstract class WindroidTurbo {
         return v;
     }
 
-    // only Windroid's patched Box64 0.4.5 saves on SIGQUIT without touching the game
+    // Windroid's build marker: changing it makes every phone unpack Box64 again
+    public static final String BOX64_BUILD = "+windroid2";
+
+    // only Windroid's patched Box64 0.4.5 saves on SIGQUIT without touching the game:
+    // the patch itself is checked in the installed box64 file
+    private static volatile int quietState = -1;   // -1 unknown, 0 no, 1 yes
+    private static volatile File rootDir;
+
+    public static void setRootDir(File dir) {
+        rootDir = dir;
+        quietState = -1;
+    }
+
     private static boolean quietSave() {
-        return usedBox64.startsWith("0.4.5");
+        if (quietState >= 0) return quietState == 1;
+        int state = 0;
+        if (usedBox64.startsWith("0.4.5") && rootDir != null) {
+            try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(new File(rootDir, "usr/local/bin/box64"), "r")) {
+                f.seek(0x374594);
+                int w = f.read() | f.read() << 8 | f.read() << 16 | f.read() << 24;
+                state = w == 0x1400967f ? 1 : 0;
+            }
+            catch (Throwable e) {}
+        }
+        quietState = state;
+        return state == 1;
     }
 
     public static String winName(Shortcut shortcut) {
@@ -6834,9 +6934,15 @@ def patch_turbo():
     edit(os.path.join(java, "xenvironment", "components", "GuestProgramLauncherComponent.java"), [
         ('        String box64Version = preferences.getString("box64_version", DefaultVersion.BOX64);\n',
          '        String box64Version = com.winlator.core.WindroidTurbo.box64Version(preferences.getString("box64_version", DefaultVersion.BOX64));\n'),
+        # Windroid's own build of a Box64 version replaces the one the phone already unpacked
+        ('        if (!box64Version.equals(currentBox64Version)) {\n',
+         '        if (!(box64Version + com.winlator.core.WindroidTurbo.BOX64_BUILD).equals(currentBox64Version)) {\n'),
+        ('            preferences.edit().putString("current_box64_version", box64Version).apply();\n',
+         '            preferences.edit().putString("current_box64_version", box64Version + com.winlator.core.WindroidTurbo.BOX64_BUILD).apply();\n'),
         ('        envVars.put("BOX64_UNITYPLAYER", "0");\n',
          '        envVars.put("BOX64_UNITYPLAYER", "0");\n'
          '        // Windroid: keep translated code on the phone (Box64 0.4+, ignored by 0.3.6)\n'
+         '        com.winlator.core.WindroidTurbo.setRootDir(environment.getRootFS().getRootDir());\n'
          '        File windroidDynaCache = new File(environment.getRootFS().getRootDir(), "home/xuser/.cache/box64");\n'
          '        windroidDynaCache.mkdirs();\n'
          '        envVars.put("BOX64_DYNACACHE", "1");\n'
