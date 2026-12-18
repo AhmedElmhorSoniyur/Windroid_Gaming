@@ -903,7 +903,7 @@ public abstract class WindroidDebugLogs {
     private static final int MAX_SESSIONS = 30;
     private static final long MAX_SESSION_BYTES = 2 * 1024 * 1024;
     private static final String[] ERROR_MARKERS = {"info:", "warn:", "err:", "error", "exception", "fatal", "failed", "crash", "segfault", "sigsegv", "sigill", "sigbus", "unhandled", "not found", "cannot",
-        "box64 ", "[box64]", "dynarec", "killed", "aborted", "signal "};
+        "box64 arm64", "killed", "aborted"};
 
     // ------------------------------------------------------------- folder
     public static File getDir(Context context) {
@@ -983,6 +983,25 @@ public abstract class WindroidDebugLogs {
     // DXVK writes its messages to files (C:\\windroid_logs\\<game>_d3d9.log ...),
     // because a Windows game has no console. Copy new lines into the session log.
     private static volatile File currentSession = null;
+
+    // the two stores that make the next start faster
+    public static void noteStores(File rootDir) {
+        try {
+            File box64 = new File(rootDir, "home/xuser/.cache/box64");
+            File textures = new File(rootDir.getParentFile().getParentFile(), "cache/vortek");
+            note("stores: Box64 translations " + (folderSize(box64) >> 20) + " MB (" + box64.getPath() + "), "
+                + "decoded textures " + (folderSize(textures) >> 20) + " MB");
+        }
+        catch (Throwable e) {}
+    }
+
+    private static long folderSize(File dir) {
+        long size = 0;
+        File[] files = dir.listFiles();
+        if (files == null) return 0;
+        for (File f : files) size += f.isDirectory() ? folderSize(f) : f.length();
+        return size;
+    }
 
     // a Windroid line in the running game's log (Turbo memory, ...)
     public static void note(String text) {
@@ -1129,7 +1148,9 @@ public abstract class WindroidDebugLogs {
         try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                if (body) errors++;
+                if (body) {
+                    if (++errors >= 99999) break;
+                }
                 else if (line.startsWith("Game: ")) game = line.substring(6);
                 else if (line.startsWith("Time: ")) time = line.substring(6);
                 else if (line.startsWith("----")) body = true;
@@ -1307,10 +1328,76 @@ public abstract class WindroidDebugLogs {
             .show();
     }
 
+    // big logs (Box64 / thousands of lines) are read away from the screen
+    // thread, only the start and the end, so the menu never freezes or crashes
     private static void showSession(final Activity activity, final File file) {
-        final String log = readFile(file);
-        final String content = summarize(file, log) + compact(log);
+        AppUtils.showToast(activity, "Opening log...");
+        new Thread(() -> {
+            String log;
+            try {
+                log = readHeadTail(file);
+            }
+            catch (Throwable e) {
+                log = "Game: ?\n----\n(could not read this log: " + e + ")\n";
+            }
+            String shown;
+            try {
+                // a phone can't show megabytes of text: summary + the last part of the log
+                String body = compact(log);
+                final int keep = 25000;
+                if (body.length() > keep) body = "... (" + (body.length() - keep) / 1024 + " KB of earlier lines left out - Share = full file)\n" + body.substring(body.length() - keep);
+                shown = summarize(file, log) + body;
+            }
+            catch (Throwable e) {
+                shown = "(could not read this log: " + e + ")\nUse Share to send the whole file.";
+            }
+            final String text = shown;
+            activity.runOnUiThread(() -> {
+                try {
+                    showSessionUi(activity, file, text);
+                }
+                catch (Throwable e) {
+                    AppUtils.showToast(activity, "This log is too big to show - use Delete All, then play again");
+                }
+            });
+        }, "WindroidLogReader").start();
+    }
+
+    // header (game, time, settings) + the last 300 KB; very long lines are cut
+    private static String readHeadTail(File file) throws IOException {
+        final int tailBytes = 120 * 1024;
+        long length = file.length();
+        StringBuilder sb = new StringBuilder();
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "r")) {
+            byte[] head = new byte[(int)Math.min(length, 16 * 1024)];
+            raf.readFully(head);
+            String headText = new String(head, java.nio.charset.StandardCharsets.UTF_8);
+            if (length <= head.length + tailBytes) {
+                byte[] all = new byte[(int)length];
+                raf.seek(0);
+                raf.readFully(all);
+                headText = new String(all, java.nio.charset.StandardCharsets.UTF_8);
+                appendCut(sb, headText);
+                return sb.toString();
+            }
+            appendCut(sb, headText.substring(0, Math.max(0, headText.lastIndexOf('\n'))));
+            sb.append("\n... (").append((length - head.length - tailBytes) / 1024).append(" KB in the middle left out - Share = full file)\n");
+            byte[] tail = new byte[tailBytes];
+            raf.seek(length - tailBytes);
+            raf.readFully(tail);
+            String tailText = new String(tail, java.nio.charset.StandardCharsets.UTF_8);
+            appendCut(sb, tailText.substring(tailText.indexOf('\n') + 1));
+        }
+        return sb.toString();
+    }
+
+    private static void appendCut(StringBuilder sb, String text) {
+        for (String line : text.split("\n")) sb.append(line.length() > 400 ? line.substring(0, 400) + " ..." : line).append("\n");
+    }
+
+    private static void showSessionUi(final Activity activity, final File file, final String content) {
         TextView textView = new TextView(activity);
+        textView.setSaveEnabled(false);   // the text is not kept by Android when the app goes to the back
         textView.setText(content);
         textView.setTextColor(0xff202020);        // dark text: the dialog is white
         textView.setBackgroundColor(0xffffffff);
@@ -1326,9 +1413,15 @@ public abstract class WindroidDebugLogs {
             .setTitle("Debug Logs")
             .setView(scrollView)
             .setPositiveButton("Copy", (dialog, which) -> {
-                ClipboardManager clipboard = (ClipboardManager)activity.getSystemService(Context.CLIPBOARD_SERVICE);
-                clipboard.setPrimaryClip(ClipData.newPlainText("Windroid Gaming logs", content));
-                AppUtils.showToast(activity, "Copied");
+                try {
+                    ClipboardManager clipboard = (ClipboardManager)activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                    String text = content.length() > 90000 ? content.substring(0, 90000) + "\n... (cut - use Share for the full file)" : content;
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Windroid Gaming logs", text));
+                    AppUtils.showToast(activity, "Copied");
+                }
+                catch (Throwable e) {
+                    AppUtils.showToast(activity, "Too big to copy - use Share");
+                }
             })
             .setNeutralButton("Share", (dialog, which) -> share(activity, file))
             .setNegativeButton("Delete", (dialog, which) -> {
@@ -6445,12 +6538,11 @@ def patch_turbo():
          '        envVars.put("BOX64_UNITYPLAYER", "0");\n'
          '        if (box64Logs == 0 && com.winlator.core.WindroidTurbo.box64Testing(context)) {\n'
          '            envVars.put("BOX64_NOBANNER", "0");\n'
-         '            envVars.put("BOX64_LOG", "1");\n'
-         '            envVars.put("BOX64_SHOWSEGV", "1");\n'
          '            envVars.put("BOX64_TRACE_FILE", "stderr");   // unbuffered: nothing lost if Box64 crashes\n'
          '        }\n'),
         ('            if (terminationCallback != null) terminationCallback.call(status);\n',
          '            com.winlator.core.WindroidDebugLogs.note("the game\'s Box64/Wine process ended, exit status " + status + (status > 128 ? " (killed by signal " + (status - 128) + ")" : ""));\n'
+         '            com.winlator.core.WindroidDebugLogs.noteStores(environment.getRootFS().getRootDir());\n'
          '            if (terminationCallback != null) terminationCallback.call(status);\n'),
     ])
     # a program that can't even start (Box64 file broken, ...) is no longer silent
