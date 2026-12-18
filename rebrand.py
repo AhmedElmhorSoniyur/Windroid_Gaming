@@ -5648,7 +5648,7 @@ public abstract class WindroidGameDB {
     private static final String ASSET = "windroid/game_settings.json";
     private static final String[] KEYS = {"screenSize", "graphicsDriver", "graphicsDriverConfig", "dxwrapper", "dxwrapperConfig",
         "audioDriver", "audioDriverConfig", "forceFullscreen", "wincomponents", "envVars", "box64Preset", "controlsProfile",
-        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf"};
+        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf", "windroidFastExe"};
 
     public static File localFile() {
         File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Windroid");
@@ -5730,7 +5730,7 @@ public abstract class WindroidGameDB {
             settings.put("wincomponents", shortcut.getExtra("wincomponents", c.getWinComponents()));
             settings.put("box64Preset", shortcut.getExtra("box64Preset", c.getBox64Preset()));
             for (String k : new String[]{"forceFullscreen", "envVars", "controlsProfile", "dinputMapperType", "preferredInputApi", "execArgs",
-                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf"}) {
+                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf", "windroidFastExe"}) {
                 String value = shortcut.getExtra(k);
                 if (!value.isEmpty()) settings.put(k, value);
             }
@@ -6333,6 +6333,16 @@ public abstract class WindroidTurbo {
             });
             panel.addView(half);
 
+            final android.widget.CheckBox fast = new android.widget.CheckBox(context);
+            fast.setText("\uD83D\uDE80 Save Box64 translations of the game itself\nRuns a copy of the game's .exe from inside Windroid (the game files stay where they are)");
+            fast.setTextColor(Color.WHITE);
+            fast.setChecked(fastExe(shortcut));
+            fast.setOnCheckedChangeListener((b, checked) -> {
+                shortcut.putExtra(KEY_FAST_EXE, checked ? null : "0");
+                shortcut.saveData();
+            });
+            panel.addView(fast);
+
             final android.widget.CheckBox guard = new android.widget.CheckBox(context);
             guard.setText("\uD83D\uDEE1 RAM guard\nGraphics can't eat the game's RAM; background apps are closed when RAM runs low");
             guard.setTextColor(Color.WHITE);
@@ -6415,6 +6425,63 @@ public abstract class WindroidTurbo {
 
     public static boolean textureSaver(Shortcut shortcut) {
         return shortcut != null && "1".equals(shortcut.getExtra(KEY_TEXTURE16));
+    }
+
+    // ------------------------------------------------------------- the game's .exe on C:
+    // PES 2021 log: "game .exe in memory: no part comes from the file". Android's
+    // shared storage (where games live, drive D:) does not allow running code from
+    // files, so Wine READS the .exe into memory instead of mapping the file, and
+    // Box64 can only save translations of code that comes from a file. That is why
+    // Wine's own files (on C:) were saved and PES2021.exe never was.
+    // Fix: a copy of the .exe (and its .dll files) on C:, inside Windroid, next to
+    // links to everything else in the game folder. The game sees its normal folder;
+    // its data is still read from the original place (nothing big is copied).
+    public static final String KEY_FAST_EXE = "windroidFastExe";
+
+    public static boolean fastExe(Shortcut shortcut) {
+        return shortcut != null && !"0".equals(shortcut.getExtra(KEY_FAST_EXE));
+    }
+
+    public static String fastExePath(Context context, Shortcut shortcut, com.winlator.container.Container container) {
+        String original = shortcut.path;
+        if (!fastExe(shortcut) || container == null || original == null) return original;
+        try {
+            File exe = new File(com.winlator.core.WineUtils.dosToUnixPath(original, container));
+            File gameDir = exe.getParentFile();
+            File driveC = new File(container.getRootDir(), ".wine/drive_c");
+            if (!exe.isFile() || gameDir == null) return original;
+            if (exe.getCanonicalPath().startsWith(container.getRootDir().getCanonicalPath())) return original;   // already inside Windroid
+            String folder = gameDir.getName().replaceAll("[^A-Za-z0-9._-]", "_");
+            File mirror = new File(driveC, "WindroidFast/" + folder);
+            mirror.mkdirs();
+            File[] entries = gameDir.listFiles();
+            if (entries == null) return original;
+            long copied = 0;
+            for (File entry : entries) {
+                File target = new File(mirror, entry.getName());
+                String lower = entry.getName().toLowerCase(Locale.ENGLISH);
+                boolean code = entry.isFile() && (lower.endsWith(".exe") || lower.endsWith(".dll"));
+                if (code) {
+                    if (java.nio.file.Files.isSymbolicLink(target.toPath())) target.delete();
+                    if (!target.isFile() || target.length() != entry.length() || target.lastModified() != entry.lastModified()) {
+                        java.nio.file.Files.copy(entry.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        target.setLastModified(entry.lastModified());
+                        copied += entry.length();
+                    }
+                }
+                else if (!target.exists() && !java.nio.file.Files.isSymbolicLink(target.toPath())) {
+                    android.system.Os.symlink(entry.getAbsolutePath(), target.getAbsolutePath());
+                }
+            }
+            String dos = "C:\\WindroidFast\\" + folder + "\\" + exe.getName();
+            WindroidDebugLogs.note("game .exe runs from C: (Box64 can save its translations): " + dos
+                + (copied > 0 ? "  - copied " + (copied >> 20) + " MB this time" : ""));
+            return dos;
+        }
+        catch (Throwable e) {
+            WindroidDebugLogs.note("game .exe copy on C: failed (" + e + ") - the game starts from its own folder");
+            return original;
+        }
     }
 
     // ------------------------------------------------------------- RAM guard (per game, ON unless unticked)
@@ -7001,7 +7068,7 @@ def patch_turbo():
          '        if (box64Logs == 0 && com.winlator.core.WindroidTurbo.box64Testing(context)) {\n'
          '            envVars.put("BOX64_NOBANNER", "0");\n'
          '            envVars.put("BOX64_TRACE_FILE", "stderr");   // unbuffered: nothing lost if Box64 crashes\n'
-         '            envVars.put("BOX64_DYNAREC_LOG", "1");       // says why a program\'s translations are (not) saved\n'
+         '            envVars.put("DXVK_HUD", "fps");              // a frame counter on the screen: is the game drawing at all?\n'
          '        }\n'),
         ('            if (terminationCallback != null) terminationCallback.call(status);\n',
          '            com.winlator.core.WindroidDebugLogs.note("the game\'s Box64/Wine process ended, exit status " + status + (status > 128 ? " (killed by signal " + (status - 128) + ")" : ""));\n'
@@ -7018,6 +7085,8 @@ def patch_turbo():
         "        }\n        return pid;\n",
     )])
     edit(os.path.join(java, "XServerDisplayActivity.java"), [
+        ("            else execPath = shortcut.path;\n",
+         "            else execPath = com.winlator.core.WindroidTurbo.fastExePath(this, shortcut, container);   // .exe copy on C: (Box64 can save it)\n"),
         ("            graphicsDriver = container.getGraphicsDriver();\n",
          "            com.winlator.core.WindroidTurbo.setGame(shortcut);   // per-game Box64 version\n"
          "            graphicsDriver = container.getGraphicsDriver();\n"),
