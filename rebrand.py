@@ -6086,15 +6086,139 @@ public abstract class WindroidTurbo {
     // Exit from the side menu: Windows programs are closed the normal way first,
     // so Box64 writes its translations (DynaCache) to the phone; a hard stop
     // (or a crash) loses them
-    public static void exitCleanly(final Activity activity, com.winlator.winhandler.WinHandler winHandler, final Runnable exit) {
+    public static void exitCleanly(final Activity activity, final com.winlator.winhandler.WinHandler winHandler,
+                                   final com.winlator.xserver.XServer xServer, final Runnable exit) {
+        final Handler handler = new Handler(Looper.getMainLooper());
+        final Runnable endSession = () -> {
+            try {
+                winHandler.exec("wineboot -e -f");
+            }
+            catch (Throwable e) {}
+            handler.postDelayed(exit, 5000);
+        };
         try {
-            AppUtils.showToast(activity, "Saving translations...");
-            winHandler.exec("wineboot -e -f");
-            new Handler(Looper.getMainLooper()).postDelayed(exit, 6000);
+            final String exe = gameExe;
+            if (exe == null || gameThreads(exe).length == 0) {
+                AppUtils.showToast(activity, "Saving translations...");
+                endSession.run();
+                return;
+            }
+            // 1) Alt+F4: the game closes itself the normal way (Box64 saves its translations)
+            AppUtils.showToast(activity, "Closing the game (Alt+F4) and saving translations...");
+            xServer.injectKeyPress(com.winlator.xserver.XKeycode.KEY_ALT_L);
+            xServer.injectKeyPress(com.winlator.xserver.XKeycode.KEY_F4);
+            xServer.injectKeyRelease(com.winlator.xserver.XKeycode.KEY_F4);
+            xServer.injectKeyRelease(com.winlator.xserver.XKeycode.KEY_ALT_L);
+            // 2) wait until the game is gone (20 s at most), 3) end the Windows session
+            final long start = System.currentTimeMillis();
+            handler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    boolean alive = gameThreads(exe).length > 0;
+                    if (alive && System.currentTimeMillis() - start < 20000) handler.postDelayed(this, 1000);
+                    else {
+                        WindroidDebugLogs.note(alive ? "exit: the game did not close with Alt+F4 (translations of the game not saved)" : "exit: the game closed itself (translations saved)");
+                        endSession.run();
+                    }
+                }
+            }, 1500);
         }
         catch (Throwable e) {
             exit.run();
         }
+    }
+
+    // ------------------------------------------------------------- the panel in Game settings
+    // [x] Special settings (heavy game)  +  two store bars (Box64 translations, decoded textures)
+    public static void addPanel(final Context context, android.view.View root, final Shortcut shortcut) {
+        try {
+            android.view.View tabs = root.findViewById(com.winlator.R.id.TabLayout);
+            if (tabs == null || !(tabs.getParent() instanceof android.view.ViewGroup)) return;
+            android.view.ViewGroup parent = (android.view.ViewGroup)tabs.getParent();
+            final float density = context.getResources().getDisplayMetrics().density;
+            int pad = Math.round(8 * density);
+            LinearLayout panel = new LinearLayout(context);
+            panel.setOrientation(LinearLayout.VERTICAL);
+            panel.setPadding(pad, pad, pad, pad);
+            android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+            bg.setColor(0xff0d0f11);
+            bg.setStroke(Math.round(density), 0xff2a4bb5);
+            bg.setCornerRadius(8 * density);
+            panel.setBackground(bg);
+
+            final android.widget.CheckBox special = new android.widget.CheckBox(context);
+            special.setText("\u26A1 Special settings (heavy game)\nAndroid gives this game the most RAM and processor from the start");
+            special.setTextColor(Color.WHITE);
+            special.setChecked(isOn(shortcut));
+            special.setOnCheckedChangeListener((b, checked) -> {
+                shortcut.putExtra(KEY, checked ? "1" : null);
+                if (checked && shortcut.getExtra(KEY_RAM).isEmpty()) {
+                    long total = totalRam(context);
+                    shortcut.putExtra(KEY_RAM, String.valueOf(total >= 7L * 1073741824L ? 6 : 4));
+                }
+                shortcut.saveData();
+            });
+            panel.addView(special);
+
+            final TextView box64Text = storeText(context, panel, "\uD83E\uDDE0 Box64 translations: ...");
+            final android.widget.ProgressBar box64Bar = storeBar(context, panel);
+            final TextView texText = storeText(context, panel, "\uD83D\uDDBC Decoded textures: ...");
+            final android.widget.ProgressBar texBar = storeBar(context, panel);
+
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.setMargins(0, pad, 0, 0);
+            parent.addView(panel, parent.indexOfChild(tabs), lp);
+
+            final String exe = shortcut.path != null ? new File(shortcut.path.replace('\\', '/')).getName().toLowerCase(Locale.ENGLISH) : "";
+            new Thread(() -> {
+                File rootfs = new File(context.getFilesDir(), "rootfs");
+                File[] caches = new File(rootfs, "home/xuser/.cache/box64").listFiles();
+                long all = 0, game = 0;
+                if (caches != null) for (File f : caches) {
+                    all += f.length();
+                    if (!exe.isEmpty() && f.getName().toLowerCase(Locale.ENGLISH).startsWith(exe)) game += f.length();
+                }
+                long textures = 0;
+                File[] tex = new File(context.getCacheDir(), "vortek").listFiles();
+                if (tex != null) for (File f : tex) textures += f.length();
+                long free = 0;
+                try {
+                    free = new android.os.StatFs(context.getCacheDir().getPath()).getAvailableBytes() >> 20;
+                }
+                catch (Throwable e) {}
+                final long gameMB = game >> 20, allMB = all >> 20, texMB = textures >> 20;
+                final long texLimit = Math.max(256, Math.min(4096, (free + texMB) / 2));
+                new Handler(Looper.getMainLooper()).post(() -> {
+                    box64Text.setText("\uD83E\uDDE0 Box64 translations: " + gameMB + " MB for this game  (" + allMB + " MB of 2048 MB in all)\n"
+                        + (gameMB == 0 ? "   nothing saved yet: play, then Exit from the side menu (the game is closed with Alt+F4)" : "   saved: the game starts faster each time"));
+                    box64Bar.setMax(2048);
+                    box64Bar.setSecondaryProgress((int)allMB);
+                    box64Bar.setProgress((int)gameMB);
+                    texText.setText("\uD83D\uDDBC Decoded textures (stadiums, players): " + texMB + " MB of up to " + texLimit + " MB");
+                    texBar.setMax((int)texLimit);
+                    texBar.setProgress((int)Math.min(texMB, texLimit));
+                });
+            }, "WindroidStores").start();
+        }
+        catch (Throwable e) {}
+    }
+
+    private static TextView storeText(Context context, LinearLayout panel, String text) {
+        TextView t = new TextView(context);
+        t.setText(text);
+        t.setTextColor(0xffdddddd);
+        t.setTextSize(12);
+        t.setPadding(0, Math.round(8 * context.getResources().getDisplayMetrics().density), 0, 0);
+        panel.addView(t);
+        return t;
+    }
+
+    private static android.widget.ProgressBar storeBar(Context context, LinearLayout panel) {
+        android.widget.ProgressBar bar = new android.widget.ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setProgressTintList(android.content.res.ColorStateList.valueOf(0xff2a4bb5));
+        bar.setSecondaryProgressTintList(android.content.res.ColorStateList.valueOf(0xff8c7556));
+        panel.addView(bar, new LinearLayout.LayoutParams(-1, Math.round(10 * context.getResources().getDisplayMetrics().density)));
+        return bar;
     }
 
     public static void onLaunch(final Activity activity, final Shortcut shortcut, Win32AppWorkarounds workarounds,
@@ -6270,9 +6394,11 @@ public abstract class WindroidTurbo {
     public static final String[] WIN_VERSIONS = {"", "win98", "winxp", "win7", "win10"};
     public static final String[] WIN_NAMES = {"Same as the computer", "Windows 98 (very old games)", "Windows XP (old games)", "Windows 7", "Windows 10"};
     private static volatile String box64Override = null;
+    private static volatile String gameExe = null;
 
     // called when a game (or the computer) starts
     public static void setGame(Shortcut shortcut) {
+        gameExe = shortcut != null && shortcut.path != null ? new File(shortcut.path.replace('\\', '/')).getName().toLowerCase(Locale.ENGLISH) : null;
         String v = shortcut != null ? shortcut.getExtra(KEY_BOX64_VERSION) : "";
         box64Override = v.isEmpty() ? null : v;
         if (box64Override != null) WindroidDebugLogs.note("Box64 version for this game: " + box64Override);
@@ -6594,7 +6720,7 @@ def patch_turbo():
         ("            guestProgramLauncherComponent.setBox64Preset(shortcut != null ? shortcut.getExtra(\"box64Preset\", container.getBox64Preset()) : container.getBox64Preset());\n",
          "            guestProgramLauncherComponent.setBox64Preset(com.winlator.core.WindroidTurbo.box64Preset(shortcut, shortcut != null ? shortcut.getExtra(\"box64Preset\", container.getBox64Preset()) : container.getBox64Preset()));\n"),
         ("            case R.id.menu_item_exit:\n                exit();\n",
-         "            case R.id.menu_item_exit:\n                com.winlator.core.WindroidTurbo.exitCleanly(this, winHandler, this::exit);\n"),
+         "            case R.id.menu_item_exit:\n                com.winlator.core.WindroidTurbo.exitCleanly(this, winHandler, xServer, this::exit);\n"),
         ("    protected void onDestroy() {\n        winHandler.stop();\n",
          "    protected void onDestroy() {\n        com.winlator.core.WindroidTurbo.stop();\n        winHandler.stop();\n"),
     ])
@@ -6611,6 +6737,11 @@ def patch_turbo():
          "        <meta-data android:name=\"android.game_mode_config\" android:resource=\"@xml/game_mode_config\" />\n"
          "    </application>\n"),
     ])
+    edit(os.path.join(java, "contentdialog", "ShortcutSettingsDialog.java"), [(
+        "        com.winlator.core.WindroidDXChooser.attach(sDXWrapper, vDXWrapperConfig);\n",
+        "        com.winlator.core.WindroidDXChooser.attach(sDXWrapper, vDXWrapperConfig);\n"
+        "        com.winlator.core.WindroidTurbo.addPanel(getContext(), findViewById(R.id.LLContent), shortcut);\n",
+    )])
     with open(os.path.join(MAIN, "res", "xml", "game_mode_config.xml"), "w", encoding="utf-8") as f:
         f.write('<?xml version="1.0" encoding="utf-8"?>\n'
                 '<game-mode-config xmlns:android="http://schemas.android.com/apk/res/android"\n'
