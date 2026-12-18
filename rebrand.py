@@ -6103,29 +6103,114 @@ public abstract class WindroidTurbo {
                 endSession.run();
                 return;
             }
-            // 1) Alt+F4: the game closes itself the normal way (Box64 saves its translations)
-            AppUtils.showToast(activity, "Closing the game (Alt+F4) and saving translations...");
-            xServer.injectKeyPress(com.winlator.xserver.XKeycode.KEY_ALT_L);
-            xServer.injectKeyPress(com.winlator.xserver.XKeycode.KEY_F4);
-            xServer.injectKeyRelease(com.winlator.xserver.XKeycode.KEY_F4);
-            xServer.injectKeyRelease(com.winlator.xserver.XKeycode.KEY_ALT_L);
-            // 2) wait until the game is gone (20 s at most), 3) end the Windows session
-            final long start = System.currentTimeMillis();
+            // 1) save the translations now (the game may not close by itself)
+            AppUtils.showToast(activity, "Saving translations... (8 seconds)");
+            new Thread(() -> saveTranslations("Exit")).start();
+            // 2) Alt+F4: the game closes itself the normal way
+            final Runnable altF4 = () -> {
+                xServer.injectKeyPress(com.winlator.xserver.XKeycode.KEY_ALT_L);
+                xServer.injectKeyPress(com.winlator.xserver.XKeycode.KEY_F4);
+                xServer.injectKeyRelease(com.winlator.xserver.XKeycode.KEY_F4);
+                xServer.injectKeyRelease(com.winlator.xserver.XKeycode.KEY_ALT_L);
+            };
+            // 3) wait until the game is gone (20 s at most), 4) end the Windows session
+            final long start = System.currentTimeMillis() + 8000;
+            handler.postDelayed(altF4, 8000);
             handler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
                     boolean alive = gameThreads(exe).length > 0;
                     if (alive && System.currentTimeMillis() - start < 20000) handler.postDelayed(this, 1000);
                     else {
-                        WindroidDebugLogs.note(alive ? "exit: the game did not close with Alt+F4 (translations of the game not saved)" : "exit: the game closed itself (translations saved)");
+                        WindroidDebugLogs.note(alive ? "exit: the game did not close with Alt+F4 (it is stopped; translations were saved before)" : "exit: the game closed itself");
                         endSession.run();
                     }
                 }
-            }, 1500);
+            }, 9500);
         }
         catch (Throwable e) {
             exit.run();
         }
+    }
+
+    // ------------------------------------------------------------- saving Box64 translations
+    // Box64 writes its translations (DynaCache) when a program ends normally, or
+    // when it gets the signal SIGQUIT (3). A game that crashes or is stopped
+    // loses them - so it never got past the same point. Windroid sends SIGQUIT:
+    //   - when the game crashes (Wine starts its debugger): progress is kept
+    //   - when you press Exit, before closing the game
+    // so every run continues from where the last one stopped.
+    private static volatile boolean watching;
+    private static volatile boolean savedAfterCrash;
+
+    private static int[] gamePids(String exe) {
+        ArrayList<Integer> pids = new ArrayList<>();
+        int uid = android.os.Process.myUid(), self = android.os.Process.myPid();
+        File[] procs = new File("/proc").listFiles();
+        if (procs == null || exe == null) return new int[0];
+        for (File proc : procs) {
+            String name = proc.getName();
+            if (!name.matches("\\d+") || Integer.parseInt(name) == self) continue;
+            try {
+                String status = FileUtils.readString(new File(proc, "status"));
+                if (status == null || !status.matches("(?s).*\\nUid:\\s+" + uid + "\\s.*")) continue;
+                String cmdline = FileUtils.readString(new File(proc, "cmdline"));
+                if (cmdline == null) continue;
+                String lower = cmdline.toLowerCase(Locale.ENGLISH);
+                if (lower.contains(exe) && !lower.contains("winedbg")) pids.add(Integer.parseInt(name));
+            }
+            catch (Throwable e) {}
+        }
+        int[] result = new int[pids.size()];
+        for (int i = 0; i < result.length; i++) result[i] = pids.get(i);
+        return result;
+    }
+
+    private static boolean winedbgRunning() {
+        int uid = android.os.Process.myUid();
+        File[] procs = new File("/proc").listFiles();
+        if (procs == null) return false;
+        for (File proc : procs) {
+            if (!proc.getName().matches("\\d+")) continue;
+            try {
+                String cmdline = FileUtils.readString(new File(proc, "cmdline"));
+                if (cmdline == null || !cmdline.toLowerCase(Locale.ENGLISH).contains("winedbg")) continue;
+                String status = FileUtils.readString(new File(proc, "status"));
+                if (status != null && status.matches("(?s).*\\nUid:\\s+" + uid + "\\s.*")) return true;
+            }
+            catch (Throwable e) {}
+        }
+        return false;
+    }
+
+    // SIGQUIT to the game: Box64 writes everything it translated so far
+    public static boolean saveTranslations(String why) {
+        int[] pids = gamePids(gameExe);
+        for (int pid : pids) {
+            try {
+                android.os.Process.sendSignal(pid, 3);
+            }
+            catch (Throwable e) {}
+        }
+        if (pids.length > 0) WindroidDebugLogs.note("Box64 translations saved (" + why + ")");
+        return pids.length > 0;
+    }
+
+    private static void startCrashWatch() {
+        watching = gameExe != null;
+        savedAfterCrash = false;
+        if (!watching) return;
+        final Handler handler = new Handler(Looper.getMainLooper());
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!watching) return;
+                new Thread(() -> {
+                    if (!savedAfterCrash && winedbgRunning() && saveTranslations("the game crashed - its progress is kept for the next start")) savedAfterCrash = true;
+                }).start();
+                handler.postDelayed(this, 2000);
+            }
+        }, 10000);
     }
 
     // ------------------------------------------------------------- the panel in Game settings
@@ -6420,6 +6505,7 @@ public abstract class WindroidTurbo {
     // called when a game (or the computer) starts
     public static void setGame(Shortcut shortcut) {
         gameExe = shortcut != null && shortcut.path != null ? new File(shortcut.path.replace('\\', '/')).getName().toLowerCase(Locale.ENGLISH) : null;
+        startCrashWatch();
         String v = shortcut != null ? shortcut.getExtra(KEY_BOX64_VERSION) : "";
         box64Override = v.isEmpty() ? null : v;
         if (box64Override != null) WindroidDebugLogs.note("Box64 version for this game: " + box64Override);
@@ -6477,6 +6563,7 @@ public abstract class WindroidTurbo {
 
     public static void stop() {
         running = false;
+        watching = false;
         try {
             if (notificationContext != null) {
                 // تم إعادة الوضع الافتراضي (closes by itself after a few seconds)
