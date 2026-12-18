@@ -5648,7 +5648,7 @@ public abstract class WindroidGameDB {
     private static final String ASSET = "windroid/game_settings.json";
     private static final String[] KEYS = {"screenSize", "graphicsDriver", "graphicsDriverConfig", "dxwrapper", "dxwrapperConfig",
         "audioDriver", "audioDriverConfig", "forceFullscreen", "wincomponents", "envVars", "box64Preset", "controlsProfile",
-        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf", "windroidFastExe"};
+        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf", "windroidFastExe", "windroidFps"};
 
     public static File localFile() {
         File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Windroid");
@@ -5730,7 +5730,7 @@ public abstract class WindroidGameDB {
             settings.put("wincomponents", shortcut.getExtra("wincomponents", c.getWinComponents()));
             settings.put("box64Preset", shortcut.getExtra("box64Preset", c.getBox64Preset()));
             for (String k : new String[]{"forceFullscreen", "envVars", "controlsProfile", "dinputMapperType", "preferredInputApi", "execArgs",
-                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf", "windroidFastExe"}) {
+                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf", "windroidFastExe", "windroidFps"}) {
                 String value = shortcut.getExtra(k);
                 if (!value.isEmpty()) settings.put(k, value);
             }
@@ -5899,6 +5899,7 @@ public abstract class WindroidGameDB {
 
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.bottomMargin = Math.round(8 * density);
+        card.setTag("windroid");   // goes to the Special Settings tab
         content.addView(card, 0, params);
     }
 }
@@ -6082,13 +6083,20 @@ public abstract class WindroidTurbo {
         return isOn(shortcut) ? Box64Preset.PERFORMANCE : preset;
     }
 
+    public static final String KEY_FPS = "windroidFps";
+
+    public static boolean fpsCounter(Shortcut shortcut) {
+        return shortcut != null && !"0".equals(shortcut.getExtra(KEY_FPS));
+    }
+
     public static void envVars(Shortcut shortcut, EnvVars envVars) {
+        if (fpsCounter(shortcut) && !envVars.has("DXVK_HUD")) envVars.put("DXVK_HUD", "fps");   // the game's own frame counter
         if (!isOn(shortcut)) return;
         if (ramGB(shortcut) >= 3 && !envVars.has("WINE_LARGE_ADDRESS_AWARE")) envVars.put("WINE_LARGE_ADDRESS_AWARE", "1");
     }
 
     // the decoded-texture store, for every game (not only Turbo): as big as the
-    // phone allows, up to 4 GB (Winlator: 256 MB, PES 2021 filled it at once)
+    // phone allows, up to 8 GB (Winlator: 256 MB, PES 2021 filled 3 GB)
     private static void textureStore(Activity activity, KeyValueSet graphicsDriverConfig) {
         if (graphicsDriverConfig == null) return;
         long freeMB = 0;
@@ -6097,7 +6105,7 @@ public abstract class WindroidTurbo {
             freeMB = fs.getAvailableBytes() >> 20;
         }
         catch (Throwable e) {}
-        long cacheMB = Math.max(256, Math.min(4096, freeMB / 2));
+        long cacheMB = Math.max(256, Math.min(8192, freeMB / 4));   // half-size textures are stored apart: room for both
         graphicsDriverConfig.put("imageCacheSize", String.valueOf(cacheMB));
         WindroidDebugLogs.note("texture store up to " + cacheMB + " MB (phone storage free " + freeMB + " MB)");
     }
@@ -6283,6 +6291,60 @@ public abstract class WindroidTurbo {
 
     // ------------------------------------------------------------- the panel in Game settings
     // [x] Special settings (heavy game)  +  two store bars (Box64 translations, decoded textures)
+    // Game settings: tabs  General | Special Settings | Win Components | Environment Variables | Advanced
+    //   General          = name, screen size, graphics, DX wrapper, audio (the settings above the tabs)
+    //   Special Settings = everything Windroid adds (Save/Default, Turbo, videos, Box64, Windows, the panel)
+    private static void arrangeTabs(Context context, android.view.ViewGroup content, final com.google.android.material.tabs.TabLayout tabLayout) {
+        try {
+            final int[] oldTabs = {com.winlator.R.id.LLTabWinComponents, com.winlator.R.id.LLTabEnvVars, com.winlator.R.id.LLTabAdvanced};
+            final LinearLayout general = new LinearLayout(context), special = new LinearLayout(context);
+            general.setOrientation(LinearLayout.VERTICAL);
+            special.setOrientation(LinearLayout.VERTICAL);
+            List<android.view.View> move = new ArrayList<>();
+            for (int i = 0; i < content.getChildCount(); i++) {
+                android.view.View child = content.getChildAt(i);
+                int id = child.getId();
+                if (child == tabLayout || id == oldTabs[0] || id == oldTabs[1] || id == oldTabs[2]) continue;
+                move.add(child);
+            }
+            for (android.view.View child : move) {
+                android.view.ViewGroup.LayoutParams lp = child.getLayoutParams();
+                content.removeView(child);
+                ("windroid".equals(child.getTag()) ? special : general).addView(child, lp);
+            }
+            content.removeView(tabLayout);
+            content.addView(tabLayout, 0);
+            content.addView(general, 1, new LinearLayout.LayoutParams(-1, -2));
+            content.addView(special, 2, new LinearLayout.LayoutParams(-1, -2));
+
+            tabLayout.addTab(tabLayout.newTab().setText("General"), 0);
+            tabLayout.addTab(tabLayout.newTab().setText("Special Settings"), 1);
+            tabLayout.setTabMode(com.google.android.material.tabs.TabLayout.MODE_SCROLLABLE);
+            final android.view.View[] pages = {general, special, content.findViewById(oldTabs[0]), content.findViewById(oldTabs[1]), content.findViewById(oldTabs[2])};
+            tabLayout.clearOnTabSelectedListeners();
+            tabLayout.addOnTabSelectedListener(new com.google.android.material.tabs.TabLayout.OnTabSelectedListener() {
+                @Override
+                public void onTabSelected(com.google.android.material.tabs.TabLayout.Tab tab) {
+                    for (int i = 0; i < pages.length; i++)
+                        if (pages[i] != null) pages[i].setVisibility(i == tab.getPosition() ? android.view.View.VISIBLE : android.view.View.GONE);
+                }
+
+                @Override
+                public void onTabUnselected(com.google.android.material.tabs.TabLayout.Tab tab) {}
+
+                @Override
+                public void onTabReselected(com.google.android.material.tabs.TabLayout.Tab tab) {
+                    onTabSelected(tab);
+                }
+            });
+            tabLayout.getTabAt(0).select();
+            for (int i = 0; i < pages.length; i++) if (pages[i] != null) pages[i].setVisibility(i == 0 ? android.view.View.VISIBLE : android.view.View.GONE);
+        }
+        catch (Throwable e) {
+            android.util.Log.e("Windroid", "arrangeTabs", e);
+        }
+    }
+
     public static void addPanel(final Context context, android.view.View root, final Shortcut shortcut) {
         try {
             android.view.View tabs = root.findViewById(com.winlator.R.id.TabLayout);
@@ -6343,6 +6405,16 @@ public abstract class WindroidTurbo {
             });
             panel.addView(fast);
 
+            final android.widget.CheckBox fps = new android.widget.CheckBox(context);
+            fps.setText("\uD83D\uDCCA FPS counter\nThe game's own frame counter, top left, from the first picture");
+            fps.setTextColor(Color.WHITE);
+            fps.setChecked(fpsCounter(shortcut));
+            fps.setOnCheckedChangeListener((b, checked) -> {
+                shortcut.putExtra(KEY_FPS, checked ? null : "0");
+                shortcut.saveData();
+            });
+            panel.addView(fps);
+
             final android.widget.CheckBox guard = new android.widget.CheckBox(context);
             guard.setText("\uD83D\uDEE1 RAM guard\nGraphics can't eat the game's RAM; background apps are closed when RAM runs low");
             guard.setTextColor(Color.WHITE);
@@ -6360,7 +6432,9 @@ public abstract class WindroidTurbo {
 
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
             lp.setMargins(0, pad, 0, 0);
+            panel.setTag("windroid");
             parent.addView(panel, parent.indexOfChild(tabs), lp);
+            arrangeTabs(context, parent, (com.google.android.material.tabs.TabLayout)tabs);
 
             final String exe = shortcut.path != null ? new File(shortcut.path.replace('\\', '/')).getName().toLowerCase(Locale.ENGLISH) : "";
             new Thread(() -> {
@@ -6382,7 +6456,7 @@ public abstract class WindroidTurbo {
                 final long gameKB = game >> 10, allMB = all >> 20, texMB = textures >> 20;
                 final long gameMB = game > 0 ? Math.max(1, game >> 20) : 0;
                 final String gameSize = gameKB < 1024 ? gameKB + " KB" : String.format(Locale.ENGLISH, "%.1f MB", gameKB / 1024.0);
-                final long texLimit = Math.max(256, Math.min(4096, (free + texMB) / 2));
+                final long texLimit = Math.max(256, Math.min(8192, (free + texMB) / 4));
                 new Handler(Looper.getMainLooper()).post(() -> {
                     box64Text.setText("\uD83E\uDDE0 Box64 translations: " + gameSize + " for this game  (" + allMB + " MB of 2048 MB in all)\n"
                         + (gameMB == 0 ? "   nothing saved yet: with Box64 0.4.5 it is saved every minute while you play" : "   saved: every start continues from here (saved every minute while you play)"));
@@ -6437,6 +6511,105 @@ public abstract class WindroidTurbo {
     // links to everything else in the game folder. The game sees its normal folder;
     // its data is still read from the original place (nothing big is copied).
     public static final String KEY_FAST_EXE = "windroidFastExe";
+    private static final String COPY_VERSION = "aligned1";
+
+    // Test (Wine 10.10): the original windesk.exe (sections every 512 bytes in the file)
+    // -> only 2 pages come from the file, the code is read into memory: the same as
+    // PES2021.exe in the phone log. The aligned copy -> every section, the code too
+    // (r-xp), is mapped from the file, and the program runs the same.
+    // Copies a Windows .exe so every section starts on a 4 KB page in the file.
+    // Wine then maps the code straight from the file (instead of reading it into
+    // memory), and Box64 can save its translations. The program in memory is
+    // exactly the same; only where the bytes sit inside the file changes.
+    // Returns false (and writes nothing) when the file can't or needn't be aligned.
+    static boolean copyAligned(File src, File dst) throws java.io.IOException {
+        final int PAGE = 4096;
+        try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(src, "r")) {
+            long fileLen = in.length();
+            if (fileLen < 1024) return false;
+            byte[] head = new byte[(int)Math.min(PAGE, fileLen)];
+            in.readFully(head);
+            java.nio.ByteBuffer h = java.nio.ByteBuffer.wrap(head).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            if ((h.getShort(0) & 0xffff) != 0x5a4d) return false;
+            int pe = h.getInt(0x3c);
+            if (pe < 0x40 || pe + 24 > head.length || h.getInt(pe) != 0x4550) return false;
+            int nsec = h.getShort(pe + 6) & 0xffff, optSize = h.getShort(pe + 20) & 0xffff, opt = pe + 24;
+            int magic = h.getShort(opt) & 0xffff;
+            boolean pe64 = magic == 0x20b;
+            if (!pe64 && magic != 0x10b) return false;
+            int secAlign = h.getInt(opt + 32), fileAlign = h.getInt(opt + 36), sizeHeaders = h.getInt(opt + 60);
+            if (secAlign <= 0 || secAlign % PAGE != 0 || fileAlign % PAGE == 0) return false;
+            int ndd = h.getInt(opt + (pe64 ? 108 : 92)), ddir = opt + (pe64 ? 112 : 96);
+            int secTab = opt + optSize;
+            if (sizeHeaders <= 0 || sizeHeaders > PAGE || secTab + nsec * 40 > head.length) return false;
+
+            long[] oldPtr = new long[nsec], size = new long[nsec], newPtr = new long[nsec], va = new long[nsec], vsize = new long[nsec];
+            Integer[] order = new Integer[nsec];
+            long rawEnd = sizeHeaders;
+            for (int i = 0; i < nsec; i++) {
+                int s = secTab + i * 40;
+                vsize[i] = h.getInt(s + 8) & 0xffffffffL;
+                va[i] = h.getInt(s + 12) & 0xffffffffL;
+                size[i] = h.getInt(s + 16) & 0xffffffffL;
+                oldPtr[i] = h.getInt(s + 20) & 0xffffffffL;
+                if (size[i] > 0 && oldPtr[i] + size[i] > fileLen) size[i] = Math.max(0, fileLen - oldPtr[i]);
+                if (size[i] > 0) rawEnd = Math.max(rawEnd, oldPtr[i] + size[i]);
+                order[i] = i;
+            }
+            java.util.Arrays.sort(order, (a, b) -> Long.compare(oldPtr[a], oldPtr[b]));
+            long cur = (sizeHeaders + PAGE - 1) / PAGE * PAGE;
+            for (int i : order) {
+                if (size[i] == 0 || oldPtr[i] == 0) continue;
+                newPtr[i] = cur;
+                cur = (cur + size[i] + PAGE - 1) / PAGE * PAGE;
+            }
+            long overlay = fileLen > rawEnd ? fileLen - rawEnd : 0, newOverlay = cur;
+
+            // new headers
+            h.putInt(opt + 36, PAGE);                                         // FileAlignment
+            h.putInt(opt + 60, (int)((sizeHeaders + PAGE - 1) / PAGE * PAGE)); // SizeOfHeaders
+            h.putInt(opt + 64, 0);                                            // CheckSum (only drivers use it)
+            if (ndd > 4) { h.putInt(ddir + 32, 0); h.putInt(ddir + 36, 0); } // signature: it points into the file, drop it
+            for (int i = 0; i < nsec; i++) h.putInt(secTab + i * 40 + 20, (int)newPtr[i]);
+
+            File tmp = new File(dst.getPath() + ".part");
+            try (java.io.RandomAccessFile out = new java.io.RandomAccessFile(tmp, "rw")) {
+                out.setLength(0);
+                out.write(head, 0, sizeHeaders);
+                java.nio.channels.FileChannel ic = in.getChannel(), oc = out.getChannel();
+                for (int i = 0; i < nsec; i++) {
+                    if (newPtr[i] == 0) continue;
+                    long done = 0;
+                    while (done < size[i]) done += ic.transferTo(oldPtr[i] + done, size[i] - done, oc.position(newPtr[i] + done));
+                }
+                if (overlay > 0) {
+                    long done = 0;
+                    while (done < overlay) done += ic.transferTo(rawEnd + done, overlay - done, oc.position(newOverlay + done));
+                }
+                out.setLength(Math.max(cur, newOverlay + overlay));
+
+                // debug directory entries hold file offsets: move them too
+                if (ndd > 6) {
+                    long dbgRva = h.getInt(ddir + 48) & 0xffffffffL, dbgSize = h.getInt(ddir + 52) & 0xffffffffL;
+                    for (int i = 0; i < nsec && dbgRva > 0; i++) {
+                        if (newPtr[i] == 0 || dbgRva < va[i] || dbgRva + dbgSize > va[i] + size[i]) continue;
+                        long at = newPtr[i] + (dbgRva - va[i]);
+                        for (long e = 0; e + 28 <= dbgSize; e += 28) {
+                            out.seek(at + e + 24);
+                            long p = Integer.reverseBytes(out.readInt()) & 0xffffffffL, np = 0;
+                            for (int j = 0; j < nsec; j++)
+                                if (newPtr[j] != 0 && p >= oldPtr[j] && p < oldPtr[j] + size[j]) np = p - oldPtr[j] + newPtr[j];
+                            if (np == 0 && p >= rawEnd && overlay > 0) np = p - rawEnd + newOverlay;
+                            if (np != 0) { out.seek(at + e + 24); out.writeInt(Integer.reverseBytes((int)np)); }
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!tmp.renameTo(dst)) { dst.delete(); if (!tmp.renameTo(dst)) throw new java.io.IOException("rename failed"); }
+            return true;
+        }
+    }
 
     public static boolean fastExe(Shortcut shortcut) {
         return shortcut != null && !"0".equals(shortcut.getExtra(KEY_FAST_EXE));
@@ -6457,15 +6630,21 @@ public abstract class WindroidTurbo {
             File[] entries = gameDir.listFiles();
             if (entries == null) return original;
             long copied = 0;
+            int aligned = 0;
             for (File entry : entries) {
                 File target = new File(mirror, entry.getName());
                 String lower = entry.getName().toLowerCase(Locale.ENGLISH);
                 boolean code = entry.isFile() && (lower.endsWith(".exe") || lower.endsWith(".dll"));
                 if (code) {
                     if (java.nio.file.Files.isSymbolicLink(target.toPath())) target.delete();
-                    if (!target.isFile() || target.length() != entry.length() || target.lastModified() != entry.lastModified()) {
-                        java.nio.file.Files.copy(entry.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                        target.setLastModified(entry.lastModified());
+                    // a small note next to the copy says which original (and which copy method) it came from
+                    File stamp = new File(mirror, "." + entry.getName() + ".windroid");
+                    String want = COPY_VERSION + ":" + entry.length() + ":" + entry.lastModified();
+                    String have = stamp.isFile() ? FileUtils.readString(stamp) : null;
+                    if (!target.isFile() || have == null || !want.equals(have.trim())) {
+                        if (copyAligned(entry, target)) aligned++;
+                        else java.nio.file.Files.copy(entry.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        FileUtils.writeString(stamp, want);
                         copied += entry.length();
                     }
                 }
@@ -6475,7 +6654,7 @@ public abstract class WindroidTurbo {
             }
             String dos = "C:\\WindroidFast\\" + folder + "\\" + exe.getName();
             WindroidDebugLogs.note("game .exe runs from C: (Box64 can save its translations): " + dos
-                + (copied > 0 ? "  - copied " + (copied >> 20) + " MB this time" : ""));
+                + (copied > 0 ? "  - copied " + (copied >> 20) + " MB this time" + (aligned > 0 ? ", " + aligned + " file(s) page-aligned so the code maps from the file" : "") : ""));
             return dos;
         }
         catch (Throwable e) {
@@ -7068,7 +7247,6 @@ def patch_turbo():
          '        if (box64Logs == 0 && com.winlator.core.WindroidTurbo.box64Testing(context)) {\n'
          '            envVars.put("BOX64_NOBANNER", "0");\n'
          '            envVars.put("BOX64_TRACE_FILE", "stderr");   // unbuffered: nothing lost if Box64 crashes\n'
-         '            envVars.put("DXVK_HUD", "fps");              // a frame counter on the screen: is the game drawing at all?\n'
          '        }\n'),
         ('            if (terminationCallback != null) terminationCallback.call(status);\n',
          '            com.winlator.core.WindroidDebugLogs.note("the game\'s Box64/Wine process ended, exit status " + status + (status > 128 ? " (killed by signal " + (status - 128) + ")" : ""));\n'
