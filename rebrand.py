@@ -991,6 +991,16 @@ public abstract class WindroidDebugLogs {
             File textures = new File(rootDir.getParentFile().getParentFile(), "cache/vortek");
             note("stores: Box64 translations " + (folderSize(box64) >> 20) + " MB (" + box64.getPath() + "), "
                 + "decoded textures " + (folderSize(textures) >> 20) + " MB");
+            // which programs have saved translations (biggest first)
+            File[] files = box64.listFiles();
+            if (files != null && files.length > 0) {
+                java.util.Arrays.sort(files, (a, b) -> Long.compare(b.length(), a.length()));
+                StringBuilder list = new StringBuilder("Box64 saved files:");
+                for (int i = 0; i < Math.min(12, files.length); i++)
+                    list.append("\n      ").append(files[i].getName()).append("  ").append(Math.max(1, files[i].length() >> 10)).append(" KB");
+                if (files.length > 12) list.append("\n      ... and ").append(files.length - 12).append(" more");
+                note(list.toString());
+            }
         }
         catch (Throwable e) {}
     }
@@ -6192,21 +6202,32 @@ public abstract class WindroidTurbo {
             }
             catch (Throwable e) {}
         }
-        if (pids.length > 0) WindroidDebugLogs.note("Box64 translations saved (" + why + ")");
+        if (pids.length > 0 && why != null) WindroidDebugLogs.note("Box64 translations saved (" + why + ")");
         return pids.length > 0;
     }
+
+    private static final int AUTOSAVE_TICKS = 30;   // 30 x 2 s = every minute
+    private static volatile int watchTicks, autoSaves;
 
     private static void startCrashWatch() {
         watching = gameExe != null;
         savedAfterCrash = false;
+        watchTicks = 0;
+        autoSaves = 0;
         if (!watching) return;
         final Handler handler = new Handler(Looper.getMainLooper());
         handler.postDelayed(new Runnable() {
             @Override
             public void run() {
                 if (!watching) return;
+                final boolean autosave = quietSave() && (++watchTicks % AUTOSAVE_TICKS == 0);
                 new Thread(() -> {
                     if (!savedAfterCrash && winedbgRunning() && saveTranslations("the game crashed - its progress is kept for the next start")) savedAfterCrash = true;
+                    else if (autosave && !savedAfterCrash) {
+                        // every minute: Box64 writes what it translated so far, the game keeps running
+                        int minute = watchTicks / AUTOSAVE_TICKS;
+                        if (saveTranslations(minute == 1 || minute % 5 == 0 ? "auto, minute " + minute : null)) autoSaves++;
+                    }
                 }).start();
                 handler.postDelayed(this, 2000);
             }
@@ -6281,11 +6302,13 @@ public abstract class WindroidTurbo {
                     free = new android.os.StatFs(context.getCacheDir().getPath()).getAvailableBytes() >> 20;
                 }
                 catch (Throwable e) {}
-                final long gameMB = game >> 20, allMB = all >> 20, texMB = textures >> 20;
+                final long gameKB = game >> 10, allMB = all >> 20, texMB = textures >> 20;
+                final long gameMB = game > 0 ? Math.max(1, game >> 20) : 0;
+                final String gameSize = gameKB < 1024 ? gameKB + " KB" : String.format(Locale.ENGLISH, "%.1f MB", gameKB / 1024.0);
                 final long texLimit = Math.max(256, Math.min(4096, (free + texMB) / 2));
                 new Handler(Looper.getMainLooper()).post(() -> {
-                    box64Text.setText("\uD83E\uDDE0 Box64 translations: " + gameMB + " MB for this game  (" + allMB + " MB of 2048 MB in all)\n"
-                        + (gameMB == 0 ? "   nothing saved yet: play, then Exit from the side menu (the game is closed with Alt+F4)" : "   saved: the game starts faster each time"));
+                    box64Text.setText("\uD83E\uDDE0 Box64 translations: " + gameSize + " for this game  (" + allMB + " MB of 2048 MB in all)\n"
+                        + (gameMB == 0 ? "   nothing saved yet: with Box64 0.4.5 it is saved every minute while you play" : "   saved: every start continues from here (saved every minute while you play)"));
                     box64Bar.setMax(2048);
                     box64Bar.setSecondaryProgress((int)allMB);
                     box64Bar.setProgress((int)gameMB);
@@ -6422,6 +6445,20 @@ public abstract class WindroidTurbo {
         }
     }
 
+    // memory held by Windroid itself (Vortek: the game's textures and GPU buffers live here)
+    private static String appMemory() {
+        try {
+            android.os.Debug.MemoryInfo mi = new android.os.Debug.MemoryInfo();
+            android.os.Debug.getMemoryInfo(mi);
+            String graphics = mi.getMemoryStat("summary.graphics");
+            long gfx = graphics != null ? Long.parseLong(graphics.trim()) : 0;
+            return String.format(Locale.ENGLISH, "  \u2022  Windroid+GPU %.1f GB (graphics %.1f GB)", mi.getTotalPss() / 1048576.0, gfx / 1048576.0);
+        }
+        catch (Throwable e) {
+            return "";
+        }
+    }
+
     // ------------------------------------------------------------- live notification
     private static final int NOTIFICATION_ID = 7001;
     private static Context notificationContext;
@@ -6454,7 +6491,7 @@ public abstract class WindroidTurbo {
                     last[1] = now;
                     String text = cpu + "RAM " + gb(usage[1]) + " GB  \u2022  " + coresUsed + " cores  \u2022  free " + gb(freeRam(context)) + " GB";
                     android.app.Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new android.app.Notification.Builder(context, "windroid_turbo") : new android.app.Notification.Builder(context);
-                    if (++ticks[0] % 10 == 1) WindroidDebugLogs.note("turbo " + text);   // numbers go to Debug Logs, not on screen
+                    if (++ticks[0] % 10 == 1) WindroidDebugLogs.note("turbo " + text + appMemory());   // numbers go to Debug Logs, not on screen
                     b.setSmallIcon(android.R.drawable.ic_media_ff)
                      .setContentTitle(title)
                      .setContentText(gameText)
@@ -6518,8 +6555,17 @@ public abstract class WindroidTurbo {
     }
 
     // Box64 version used now: the game's own, else the one in Settings
+    private static volatile String usedBox64 = "";
+
     public static String box64Version(String settingsVersion) {
-        return box64Override != null ? box64Override : settingsVersion;
+        String v = box64Override != null ? box64Override : settingsVersion;
+        usedBox64 = v != null ? v : "";
+        return v;
+    }
+
+    // only Windroid's patched Box64 0.4.5 saves on SIGQUIT without touching the game
+    private static boolean quietSave() {
+        return usedBox64.startsWith("0.4.5");
     }
 
     public static String winName(Shortcut shortcut) {
@@ -8638,6 +8684,58 @@ BOX64_URL = "https://raw.githubusercontent.com/brunodev85/winlator/main/installa
 BOX64_SHA256 = "ba9e8acb06b9d8a33b8c8fadda6b2790b313ee38659232b59c0752ae00209911"
 
 
+# Box64 0.4.5 writes its translations (DynaCache) when it gets SIGQUIT, but
+# then it also hands SIGQUIT to Wine, and Wine kills one thread of the game
+# for it. This 7-instruction patch makes SIGQUIT "save only": Box64 writes
+# everything it translated so far and the game keeps running untouched.
+# So Windroid can save every minute while you play (progress is never lost).
+# Tested under qemu: the cache file is written mid-run, the program's own
+# handler is not called, it keeps running, and the next run loads the cache.
+# Addresses are for the exact file checked by BOX64_SHA256.
+#   my_sigactionhandler_oldcode_64, right after unlockMutex():
+#     if (sig == SIGQUIT) { SerializeAllMapping(); relockMutex(); return 1; }
+#   (return 1 = the same "signal ignored" exit Box64 uses for SIG_IGN)
+#   The 6-instruction stub lives in DynaCacheList (only used by "box64 -dl").
+def box64_quiet_save(binary):
+    d = bytearray(binary)
+    phoff = struct.unpack_from("<Q", d, 0x20)[0]
+    loads = []
+    for i in range(struct.unpack_from("<H", d, 0x38)[0]):
+        ptype, _, off, va, _, filesz = struct.unpack_from("<IIQQQQ", d, phoff + i * 56)
+        if ptype == 1:
+            loads.append((va, off, filesz))
+
+    def at(va):
+        for v, o, s in loads:
+            if v <= va < v + s:
+                return va - v + o
+        sys.exit(f"[windroid] ERROR: box64 address {va:#x} not found")
+
+    def word(va):
+        return struct.unpack_from("<I", d, at(va))[0]
+
+    def b(pc, t, op=0x14000000):
+        return op | (((t - pc) >> 2) & 0x3ffffff)
+
+    hook, back, ignored, serialize, stub = 0x34b74594, 0x34b74598, 0x34b748b8, 0x34b965c0, 0x34b99f90
+    if (word(hook), word(back), word(ignored), word(stub)) != (0xb941ee81, 0xb9001be0, 0xb9401be0, 0xa9bb7bfd):
+        log("WARNING: box64 is not the expected build - translations save only when the game closes")
+        return binary
+    code = [
+        0xb941ee81,                                                   # ldr  w1, [x20, #492]   (moved here)
+        0x71000e7f,                                                   # cmp  w19, #3           (SIGQUIT?)
+        0x54000001 | ((((back - (stub + 8)) >> 2) & 0x7ffff) << 5),   # b.ne back              (other signals: as before)
+        0xb9001be0,                                                   # str  w0, [sp, #24]     (Locks)
+        b(stub + 16, serialize, 0x94000000),                          # bl   SerializeAllMapping
+        b(stub + 20, ignored),                                        # b    relockMutex + return 1
+    ]
+    for i, w in enumerate(code):
+        struct.pack_into("<I", d, at(stub + 4 * i), w)
+    struct.pack_into("<I", d, at(hook), b(hook, stub))
+    log("box64: SIGQUIT = save translations only (the game keeps running)")
+    return bytes(d)
+
+
 def patch_box64():
     import hashlib, urllib.request
     if os.environ.get("WINDROID_SKIP_BOX64"):
@@ -8657,7 +8755,7 @@ def patch_box64():
     target = os.path.join(MAIN, "assets", "box64", f"box64-{BOX64_VERSION}.tzst")
     with open(target, "wb") as f:
         f.write(data)
-    patch_tzst(target)   # /data/data/com.winlator -> /data/data/com.windroid
+    patch_tzst(target, {"./usr/local/bin/box64": box64_quiet_save})   # + /data/data/com.winlator -> com.windroid
     core = os.path.join(MAIN, "java", "com", "winlator", "core")
     edit(os.path.join(core, "GeneralComponents.java"), [(
         "items = new String[]{DefaultVersion.BOX64};",
