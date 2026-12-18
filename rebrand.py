@@ -950,6 +950,15 @@ public abstract class WindroidDebugLogs {
         final boolean[] dllReportWritten = {false};
         return (line) -> {
             if (line == null) return;
+            // Box64 diagnostics (BOX64_DYNAREC_LOG=1): keep only what tells why a program's
+            // translations are (not) saved, drop the thousands of memory lines
+            if (line.startsWith("[BOX64] ") || line.startsWith("[BOX32] ")) {
+                String l = line.toLowerCase(Locale.ENGLISH);
+                boolean useful = l.contains("dynacache") || l.contains("ignoring mapping")
+                    || (l.contains("mapping of fd") && (l.contains(".exe") || l.contains(".dll")));
+                if (!useful && (l.contains("free dynablocks") || l.contains("unmap ") || l.contains("max_db") || l.contains("bridge")
+                    || l.contains("altjump") || l.contains("mapping of fd") || l.contains("enlarging mapping") || l.contains("volatile"))) return;
+            }
             // first line from Wine = the game files are in place: note which DirectX files are really there
             if (!dllReportWritten[0] && container != null) {
                 dllReportWritten[0] = true;
@@ -5639,7 +5648,7 @@ public abstract class WindroidGameDB {
     private static final String ASSET = "windroid/game_settings.json";
     private static final String[] KEYS = {"screenSize", "graphicsDriver", "graphicsDriverConfig", "dxwrapper", "dxwrapperConfig",
         "audioDriver", "audioDriverConfig", "forceFullscreen", "wincomponents", "envVars", "box64Preset", "controlsProfile",
-        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard"};
+        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf"};
 
     public static File localFile() {
         File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Windroid");
@@ -5721,7 +5730,7 @@ public abstract class WindroidGameDB {
             settings.put("wincomponents", shortcut.getExtra("wincomponents", c.getWinComponents()));
             settings.put("box64Preset", shortcut.getExtra("box64Preset", c.getBox64Preset()));
             for (String k : new String[]{"forceFullscreen", "envVars", "controlsProfile", "dinputMapperType", "preferredInputApi", "execArgs",
-                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard"}) {
+                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf"}) {
                 String value = shortcut.getExtra(k);
                 if (!value.isEmpty()) settings.put(k, value);
             }
@@ -6206,6 +6215,29 @@ public abstract class WindroidTurbo {
         return pids.length > 0;
     }
 
+    // which parts of the game's .exe are read from the file (Box64 can only save those)
+    private static void noteExeMapping() {
+        try {
+            int[] pids = gamePids(gameExe);
+            for (int pid : pids) {
+                String maps = FileUtils.readString(new File("/proc/" + pid + "/maps"));
+                if (maps == null) continue;
+                StringBuilder sb = new StringBuilder();
+                int n = 0;
+                for (String l : maps.split("\n")) {
+                    if (!l.toLowerCase(Locale.ENGLISH).contains(gameExe)) continue;
+                    if (n++ < 12) sb.append("\n      ").append(l.replaceAll("\\s+", " "));
+                }
+                if (n > 0) {
+                    WindroidDebugLogs.note("game .exe in memory (pid " + pid + ", " + n + " parts from the file):" + sb);
+                    return;
+                }
+            }
+            WindroidDebugLogs.note("game .exe in memory: no part comes from the file (" + pids.length + " processes)");
+        }
+        catch (Throwable e) {}
+    }
+
     private static final int AUTOSAVE_TICKS = 30;   // 30 x 2 s = every minute
     private static volatile int watchTicks, autoSaves;
     private static volatile boolean autosaveTold;
@@ -6240,6 +6272,7 @@ public abstract class WindroidTurbo {
                         // every minute: Box64 writes what it translated so far, the game keeps running
                         int minute = watchTicks / AUTOSAVE_TICKS;
                         if (saveTranslations(minute == 1 || minute % 5 == 0 ? "auto, minute " + minute : null)) autoSaves++;
+                        if (minute == 1) noteExeMapping();
                         else if (minute == 1) WindroidDebugLogs.note("Box64 autosave: the game process was not found (" + gameExe + ")");
                     }
                 }).start();
@@ -6289,6 +6322,16 @@ public abstract class WindroidTurbo {
                 shortcut.saveData();
             });
             panel.addView(saver);
+
+            final android.widget.CheckBox half = new android.widget.CheckBox(context);
+            half.setText("\uD83D\uDCD0 Lighter big textures\nBig stadium/player textures at half size: 4x less graphics memory (a little softer)");
+            half.setTextColor(Color.WHITE);
+            half.setChecked(textureHalf(shortcut));
+            half.setOnCheckedChangeListener((b, checked) -> {
+                shortcut.putExtra(KEY_TEXHALF, checked ? null : "0");
+                shortcut.saveData();
+            });
+            panel.addView(half);
 
             final android.widget.CheckBox guard = new android.widget.CheckBox(context);
             guard.setText("\uD83D\uDEE1 RAM guard\nGraphics can't eat the game's RAM; background apps are closed when RAM runs low");
@@ -6364,6 +6407,11 @@ public abstract class WindroidTurbo {
     }
 
     public static final String KEY_TEXTURE16 = "windroidTexture16";
+    public static final String KEY_TEXHALF = "windroidTexHalf";
+
+    public static boolean textureHalf(Shortcut shortcut) {
+        return shortcut != null && !"0".equals(shortcut.getExtra(KEY_TEXHALF));
+    }
 
     public static boolean textureSaver(Shortcut shortcut) {
         return shortcut != null && "1".equals(shortcut.getExtra(KEY_TEXTURE16));
@@ -6427,6 +6475,8 @@ public abstract class WindroidTurbo {
         textureStore(activity, graphicsDriverConfig);
         try {
             android.system.Os.setenv("WINDROID_TEXTURE16", textureSaver(shortcut) ? "1" : "0", true);
+            android.system.Os.setenv("WINDROID_TEXHALF", textureHalf(shortcut) ? "1" : "0", true);
+            if (textureHalf(shortcut)) WindroidDebugLogs.note("lighter big textures ON (1024+ kept at half size, 4x less memory)");
             if (textureSaver(shortcut)) WindroidDebugLogs.note("texture memory saver ON (16-bit textures, half the RAM)");
         }
         catch (Throwable e) {}
@@ -6951,6 +7001,7 @@ def patch_turbo():
          '        if (box64Logs == 0 && com.winlator.core.WindroidTurbo.box64Testing(context)) {\n'
          '            envVars.put("BOX64_NOBANNER", "0");\n'
          '            envVars.put("BOX64_TRACE_FILE", "stderr");   // unbuffered: nothing lost if Box64 crashes\n'
+         '            envVars.put("BOX64_DYNAREC_LOG", "1");       // says why a program\'s translations are (not) saved\n'
          '        }\n'),
         ('            if (terminationCallback != null) terminationCallback.call(status);\n',
          '            com.winlator.core.WindroidDebugLogs.note("the game\'s Box64/Wine process ended, exit status " + status + (status > 128 ? " (killed by signal " + (status - 128) + ")" : ""));\n'
@@ -8595,6 +8646,133 @@ static void windroidPack16(const uint8_t* src, void* dstData, int count, bool al
 '''
 
 
+
+# ---------------------------------------------------------------------------
+# Lighter big textures (per game, ON unless unticked)
+# PES 2021 log: graphics grew to 3.4 GB. On this GPU a compressed (BC) texture
+# is stored decoded, twice (the image + its upload buffer): about 8x its size
+# on a PC. Big textures (1024 and up) are now kept at half width and height:
+# a 2048x2048 stadium texture uses 4x less memory. The game draws them the
+# same way (textures are sampled 0..1), only a little softer. On a phone screen
+# at 800x600 or 720p the difference is hard to see.
+#   env WINDROID_TEXHALF=1  (set by Windroid per game)
+# ---------------------------------------------------------------------------
+def patch_vortek_half():
+    vortek = os.path.join(MAIN, "cpp", "vortekrenderer")
+    edit(os.path.join(vortek, "include", "texture_decoder.h"), [
+        ("    short width;\n    short height;\n    VkBuffer buffer;\n",
+         "    short width;\n    short height;\n"
+         "    short srcWidth;    // Windroid: size of the game's texture (width/height = stored size)\n"
+         "    short srcHeight;\n"
+         "    VkBuffer buffer;\n"),
+        ("extern bool TextureDecoder_containsImage(",
+         "extern void TextureDecoder_scaleCopy(TextureDecoder* textureDecoder, VkImage srcImage, VkImage dstImage, VkOffset3D* srcOffset, VkOffset3D* dstOffset, VkExtent3D* extent);\n"
+         "extern bool TextureDecoder_containsImage("),
+    ])
+    edit(os.path.join(vortek, "src", "texture_decoder.c"), [
+        ("static int windroidBpp(void) {",
+         "static int windroidTexHalf = -1;\n\n"
+         "static bool windroidHalf(void) {\n"
+         "    if (windroidTexHalf < 0) {\n"
+         "        const char* value = getenv(\"WINDROID_TEXHALF\");\n"
+         "        windroidTexHalf = (value && value[0] == '1') ? 1 : 0;\n"
+         "    }\n"
+         "    return windroidTexHalf == 1;\n"
+         "}\n\n"
+         "// 2x2 average: src w*h BGRA -> dst (w/2)*(h/2) BGRA\n"
+         "static void windroidShrink(const uint8_t* src, uint8_t* dst, int w, int h) {\n"
+         "    int hw = w / 2, hh = h / 2;\n"
+         "    for (int y = 0; y < hh; y++) {\n"
+         "        const uint8_t* r0 = src + (size_t)(y * 2) * w * 4;\n"
+         "        const uint8_t* r1 = r0 + (size_t)w * 4;\n"
+         "        uint8_t* d = dst + (size_t)y * hw * 4;\n"
+         "        for (int x = 0; x < hw; x++, r0 += 8, r1 += 8, d += 4) {\n"
+         "            for (int c = 0; c < 4; c++) d[c] = (uint8_t)((r0[c] + r0[c + 4] + r1[c] + r1[c + 4] + 2) >> 2);\n"
+         "        }\n"
+         "    }\n"
+         "}\n\n"
+         "static int windroidBpp(void) {"),
+    ])
+    td = os.path.join(vortek, "src", "texture_decoder.c")
+    with open(td, encoding="utf-8") as f:
+        text = f.read()
+    old_name = 'sprintf(filename, CACHE_DIR "/%lx-%dx%d-%d%s.imd", hash, image->width, image->height, image->format, windroidLowMemory() ? "-16" : "");'
+    assert text.count(old_name) == 2, "texture cache names changed"
+    text = text.replace(old_name, 'sprintf(filename, CACHE_DIR "/%lx-%dx%d-%d%s%s.imd", hash, image->width, image->height, image->format, windroidLowMemory() ? "-16" : "", image->width != image->srcWidth ? "-h" : "");')
+    old_decode = text[text.index("        if (dstImage->width >= CACHE_MIN_IMAGE_WIDTH && dstImage->height >= CACHE_MIN_IMAGE_WIDTH) {\n"):
+                      text.index("        munmap(data, srcBuffer->memory->allocationSize);\n")]
+    new_decode = (
+        "        if (dstImage->srcWidth >= CACHE_MIN_IMAGE_WIDTH && dstImage->srcHeight >= CACHE_MIN_IMAGE_WIDTH) {\n"
+        "            int memorySize = (dstImage->srcWidth / 4) * (dstImage->srcHeight / 4) * blockSize;\n"
+        "            hash = murmurHash64(imageData, memorySize, dstImage->format);\n"
+        "            isCachedImage = readCachedImage(dstImage, hash);\n"
+        "        }\n\n"
+        "        if (!isCachedImage) {\n"
+        "            int sw = dstImage->srcWidth, sh = dstImage->srcHeight;\n"
+        "            bool half = dstImage->width != sw;\n"
+        "            if (windroidLowMemory() || half) {\n"
+        "                uint8_t* full = malloc((size_t)sw * sh * 4);\n"
+        "                if (full) {\n"
+        "                    memset(full, 0, (size_t)sw * sh * 4);\n"
+        "                    BCDecoder_decode(imageData, full, sw, sh, bcN, isNoAlphaU, textureDecoder->threadPool);\n"
+        "                    if (half) windroidShrink(full, full, sw, sh);   // in place: each row is read before it is written\n"
+        "                    int count = dstImage->width * dstImage->height;\n"
+        "                    if (windroidLowMemory()) windroidPack16(full, dstImage->decompressedData, count, windroidHasAlpha(dstImage->format));\n"
+        "                    else memcpy(dstImage->decompressedData, full, (size_t)count * 4);\n"
+        "                    free(full);\n"
+        "                }\n"
+        "            }\n"
+        "            else BCDecoder_decode(imageData, dstImage->decompressedData, sw, sh, bcN, isNoAlphaU, textureDecoder->threadPool);\n"
+        "            if (hash > 0) writeImageToCache(textureDecoder, dstImage, hash);\n"
+        "        }\n\n")
+    assert "windroidPack16(full, dstImage->decompressedData, dstImage->width * dstImage->height" in old_decode
+    text = text.replace(old_decode, new_decode)
+    with open(td, "w", encoding="utf-8") as f:
+        f.write(text)
+    edit(td, [
+        ("    newImage->width = imageInfo->extent.width;\n    newImage->height = imageInfo->extent.height;\n",
+         "    newImage->width = imageInfo->extent.width;\n    newImage->height = imageInfo->extent.height;\n"
+         "    newImage->srcWidth = newImage->width;\n    newImage->srcHeight = newImage->height;\n"
+         "    if (windroidHalf() && newImage->width >= 1024 && newImage->height >= 1024 && !(newImage->width & 7) && !(newImage->height & 7)\n"
+         "        && imageInfo->extent.depth == 1) {\n"
+         "        newImage->width /= 2;\n"
+         "        newImage->height /= 2;\n"
+         "        imageInfo->extent.width = newImage->width;\n"
+         "        imageInfo->extent.height = newImage->height;\n"
+         "    }\n"),
+        ("bool TextureDecoder_containsImage(TextureDecoder* textureDecoder, VkImage image) {",
+         "// a copy between images: half-size textures get half the offsets and size\n"
+         "void TextureDecoder_scaleCopy(TextureDecoder* textureDecoder, VkImage srcImage, VkImage dstImage, VkOffset3D* srcOffset, VkOffset3D* dstOffset, VkExtent3D* extent) {\n"
+         "    int si = indexOfImage(textureDecoder, srcImage), di = indexOfImage(textureDecoder, dstImage);\n"
+         "    TextureDecoder_Image* s = si != -1 ? textureDecoder->images.elements[si] : NULL;\n"
+         "    TextureDecoder_Image* d = di != -1 ? textureDecoder->images.elements[di] : NULL;\n"
+         "    bool sh = s && s->width != s->srcWidth, dh = d && d->width != d->srcWidth;\n"
+         "    if (!sh && !dh) return;\n"
+         "    if (sh) { srcOffset->x /= 2; srcOffset->y /= 2; }\n"
+         "    if (dh) { dstOffset->x /= 2; dstOffset->y /= 2; }\n"
+         "    extent->width = extent->width > 1 ? extent->width / 2 : 1;\n"
+         "    extent->height = extent->height > 1 ? extent->height / 2 : 1;\n"
+         "}\n\n"
+         "bool TextureDecoder_containsImage(TextureDecoder* textureDecoder, VkImage image) {"),
+    ])
+    edit(os.path.join(vortek, "src", "request_handler.c"), [
+        ("    vulkanWrapper.vkCmdCopyImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, regions);\n",
+         "    if (context->textureDecoder) {\n"
+         "        for (uint32_t i = 0; i < regionCount; i++)\n"
+         "            TextureDecoder_scaleCopy(context->textureDecoder, srcImage, dstImage, &regions[i].srcOffset, &regions[i].dstOffset, &regions[i].extent);\n"
+         "    }\n"
+         "    vulkanWrapper.vkCmdCopyImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, regions);\n"),
+        ("    vulkanWrapper.vkCmdCopyImage2(commandBuffer, &copyImageInfo);\n",
+         "    if (context->textureDecoder) {\n"
+         "        for (uint32_t i = 0; i < copyImageInfo.regionCount; i++) {\n"
+         "            VkImageCopy2* r = (VkImageCopy2*)&copyImageInfo.pRegions[i];\n"
+         "            TextureDecoder_scaleCopy(context->textureDecoder, copyImageInfo.srcImage, copyImageInfo.dstImage, &r->srcOffset, &r->dstOffset, &r->extent);\n"
+         "        }\n"
+         "    }\n"
+         "    vulkanWrapper.vkCmdCopyImage2(commandBuffer, &copyImageInfo);\n"),
+    ])
+    log("Vortek: big textures (1024+) at half size when 'Lighter big textures' is on (4x less memory)")
+
 def patch_vortek_bc7():
     vortek = os.path.join(MAIN, "cpp", "vortekrenderer")
     with open(os.path.join(vortek, "include", "windroid_bcdec.h"), "w", encoding="utf-8") as f:
@@ -8903,6 +9081,7 @@ if __name__ == "__main__":
     patch_game_settings()
     patch_turbo()
     patch_vortek_bc7()
+    patch_vortek_half()
     patch_preloader()
     patch_game_tabs()
     patch_box64()
