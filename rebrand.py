@@ -1667,6 +1667,21 @@ public class WindroidTaskbar implements OnGetProcessInfoListener {
         hide.setOnClickListener((v) -> setVisible(false));
         bar.addView(hide, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
 
+        // quick exit (red X, next to the hide arrow): closes the game/computer at once
+        // (the game's Box64 translations are saved first when their store is on)
+        TextView quit = makeText("\u2715", 15, Color.WHITE);
+        quit.setPadding(dp(10, density), 0, dp(10, density), 0);
+        quit.setBackgroundColor(0xFFC62828);
+        quit.setOnClickListener((v) -> {
+            try {
+                activity.getClass().getMethod("windroidQuickExit").invoke(activity);
+            }
+            catch (Throwable e) {
+                activity.finish();
+            }
+        });
+        bar.addView(quit, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
+
         // open programs (middle, scrolls if many)
         HorizontalScrollView scroll = new HorizontalScrollView(activity);
         scroll.setHorizontalScrollBarEnabled(false);
@@ -1847,6 +1862,13 @@ def patch_taskbar():
         "        if (container != null) {\n"
         "            com.winlator.core.WindroidTaskbar.attach(this, rootView, xServer, winHandler, shortcut == null && !getIntent().hasExtra(\"exec_path\"), container);\n"
         "        }\n",
+    ), (
+        "    private void exit() {\n",
+        "    // taskbar quick exit\n"
+        "    public void windroidQuickExit() {\n"
+        "        com.winlator.core.WindroidTurbo.quickExit(this, this::exit);\n"
+        "    }\n\n"
+        "    private void exit() {\n",
     )])
     log("Windroid taskbar (all themes)")
 
@@ -6014,8 +6036,48 @@ public abstract class WindroidTurbo {
     private static Object hintSession;
     private static volatile boolean running;
 
+    // ------------------------------------------------------------- Special Settings (per game)
+    // The blue switch on top of the "Special Settings" tab: when it is off, nothing
+    // Windroid adds is used for this game (it runs like plain Winlator).
+    // Games set up before the switch existed keep working: they count as on.
+    public static final String KEY_SPECIAL = "windroidSpecial";
+    public static final String KEY_TEX_STORE = "windroidTexStore";      // blue dot: keep decoded textures for this game
+    public static final String KEY_BOX64_STORE = "windroidBox64Store";  // blue dot: keep Box64 translations for this game
+
+    public static boolean special(Shortcut shortcut) {
+        if (shortcut == null) return false;
+        String v = shortcut.getExtra(KEY_SPECIAL);
+        if ("1".equals(v)) return true;
+        if ("0".equals(v)) return false;
+        for (String k : new String[]{KEY, KEY_TEXTURE16, KEY_NO_VIDEOS, KEY_BOX64_VERSION, KEY_WIN_VERSION})
+            if (!shortcut.getExtra(k).isEmpty()) return true;
+        return false;
+    }
+
+    // what the checkbox says (without the master switch)
+    public static boolean raw(Shortcut shortcut, String key, boolean onByDefault) {
+        if (shortcut == null) return false;
+        String v = shortcut.getExtra(key);
+        return onByDefault ? !"0".equals(v) : "1".equals(v);
+    }
+
+    public static boolean texStore(Shortcut shortcut) {
+        return special(shortcut) && raw(shortcut, KEY_TEX_STORE, false);
+    }
+
+    public static boolean box64Store(Shortcut shortcut) {
+        return special(shortcut) && raw(shortcut, KEY_BOX64_STORE, false);
+    }
+
+    // this game's own texture store (Android may empty the app's cache folder,
+    // so it lives with the app's files, one folder per game)
+    public static File texStoreDir(Context context, Shortcut shortcut) {
+        String exe = shortcut != null && shortcut.path != null ? new File(shortcut.path.replace('\\', '/')).getName().toLowerCase(Locale.ENGLISH) : "game";
+        return new File(context.getFilesDir(), "texstore/" + exe.replaceAll("[^a-z0-9._-]", "_"));
+    }
+
     public static boolean isOn(Shortcut shortcut) {
-        return shortcut != null && "1".equals(shortcut.getExtra(KEY));
+        return special(shortcut) && raw(shortcut, KEY, false);
     }
 
     public static int cpuPercent(Shortcut shortcut) {
@@ -6086,7 +6148,7 @@ public abstract class WindroidTurbo {
     public static final String KEY_FPS = "windroidFps";
 
     public static boolean fpsCounter(Shortcut shortcut) {
-        return shortcut != null && !"0".equals(shortcut.getExtra(KEY_FPS));
+        return special(shortcut) && raw(shortcut, KEY_FPS, true);
     }
 
     public static void envVars(Shortcut shortcut, EnvVars envVars) {
@@ -6097,8 +6159,16 @@ public abstract class WindroidTurbo {
 
     // the decoded-texture store, for every game (not only Turbo): as big as the
     // phone allows, up to 8 GB (Winlator: 256 MB, PES 2021 filled 3 GB)
-    private static void textureStore(Activity activity, KeyValueSet graphicsDriverConfig) {
+    private static void textureStore(Activity activity, Shortcut shortcut, KeyValueSet graphicsDriverConfig) {
         if (graphicsDriverConfig == null) return;
+        if (!texStore(shortcut)) {
+            graphicsDriverConfig.put("imageCacheSize", "0");   // this game keeps nothing
+            try { android.system.Os.unsetenv("WINDROID_TEXSTORE_DIR"); } catch (Throwable e) {}
+            return;
+        }
+        File dir = texStoreDir(activity, shortcut);
+        dir.mkdirs();
+        try { android.system.Os.setenv("WINDROID_TEXSTORE_DIR", dir.getPath(), true); } catch (Throwable e) {}
         long freeMB = 0;
         try {
             android.os.StatFs fs = new android.os.StatFs(activity.getCacheDir().getPath());
@@ -6108,6 +6178,20 @@ public abstract class WindroidTurbo {
         long cacheMB = Math.max(256, Math.min(8192, freeMB / 4));   // half-size textures are stored apart: room for both
         graphicsDriverConfig.put("imageCacheSize", String.valueOf(cacheMB));
         WindroidDebugLogs.note("texture store up to " + cacheMB + " MB (phone storage free " + freeMB + " MB)");
+    }
+
+    // Quick exit (red X on the taskbar): no waiting for the game to close itself.
+    // If this game keeps its Box64 translations they are written first (2 seconds).
+    public static void quickExit(final Activity activity, final Runnable exit) {
+        if (box64StoreOn && quietSave() && gameExe != null) {
+            android.widget.Toast.makeText(activity, "Saving translations...", android.widget.Toast.LENGTH_SHORT).show();
+            new Thread(() -> {
+                saveTranslations("quick exit");
+                try { Thread.sleep(2000); } catch (InterruptedException e) {}
+                activity.runOnUiThread(exit);
+            }).start();
+        }
+        else exit.run();
     }
 
     // Exit from the side menu: Windows programs are closed the normal way first,
@@ -6264,14 +6348,14 @@ public abstract class WindroidTurbo {
             @Override
             public void run() {
                 if (!watching) return;
-                if (watchTicks == 0 && !autosaveTold) {
+                if (watchTicks == 0 && !autosaveTold && box64StoreOn) {
                     autosaveTold = true;
                     final boolean on = quietSave();
                     new Thread(() -> WindroidDebugLogs.note(on
                         ? "Box64 autosave ON: translations are written every minute (game processes now: " + gamePids(gameExe).length + ")"
                         : "Box64 autosave OFF: needs Box64 0.4.5 (Windroid build) - now: " + (usedBox64.isEmpty() ? "unknown" : usedBox64))).start();
                 }
-                final boolean autosave = quietSave() && (++watchTicks % AUTOSAVE_TICKS == 0);
+                final boolean autosave = box64StoreOn && quietSave() && (++watchTicks % AUTOSAVE_TICKS == 0);
                 final boolean guard = (++guardTicks % 15 == 0);
                 new Thread(() -> {
                     if (guard) guardTick();
@@ -6345,6 +6429,33 @@ public abstract class WindroidTurbo {
         }
     }
 
+    private static void tint(android.widget.CompoundButton b, int color) {
+        android.content.res.ColorStateList c = android.content.res.ColorStateList.valueOf(color);
+        try {
+            if (b instanceof android.widget.Switch) {
+                ((android.widget.Switch)b).setThumbTintList(c);
+                ((android.widget.Switch)b).setTrackTintList(android.content.res.ColorStateList.valueOf(0x882f6bff));
+            }
+            else b.setButtonTintList(c);
+        }
+        catch (Throwable e) {}
+    }
+
+    // a round blue choice (the "blue dot")
+    private static android.widget.CheckBox blueDot(Context context, String text, boolean checked, final Callback<Boolean> onChange) {
+        android.widget.CheckBox dot = new android.widget.CheckBox(context);
+        try {
+            dot.setButtonDrawable(android.R.drawable.btn_radio);
+        }
+        catch (Throwable e) {}
+        tint(dot, 0xff2f6bff);
+        dot.setText(text);
+        dot.setTextColor(Color.WHITE);
+        dot.setChecked(checked);
+        dot.setOnCheckedChangeListener((b, c) -> onChange.call(c));
+        return dot;
+    }
+
     public static void addPanel(final Context context, android.view.View root, final Shortcut shortcut) {
         try {
             android.view.View tabs = root.findViewById(com.winlator.R.id.TabLayout);
@@ -6361,10 +6472,31 @@ public abstract class WindroidTurbo {
             bg.setCornerRadius(8 * density);
             panel.setBackground(bg);
 
+            // the blue switch: Special Settings on/off for this game
+            final android.widget.Switch master = new android.widget.Switch(context);
+            master.setText("\u25CF Special Settings for this game");
+            master.setTextColor(Color.WHITE);
+            master.setTextSize(16);
+            master.setTypeface(null, android.graphics.Typeface.BOLD);
+            master.setChecked(special(shortcut));
+            tint(master, 0xff2f6bff);
+            panel.addView(master);
+            final TextView masterHint = new TextView(context);
+            masterHint.setTextColor(0xff9fb0c8);
+            masterHint.setText("Off: this game runs like plain Winlator - nothing below is used");
+            panel.addView(masterHint);
+
+            final android.widget.CheckBox texDot = blueDot(context, "\uD83D\uDD35 Keep decoded textures (stadiums, players) for this game",
+                raw(shortcut, KEY_TEX_STORE, false), (checked) -> { shortcut.putExtra(KEY_TEX_STORE, checked ? "1" : null); shortcut.saveData(); });
+            panel.addView(texDot);
+            final android.widget.CheckBox boxDot = blueDot(context, "\uD83D\uDD35 Keep Box64 translations for this game (needs Box64 0.4.5)",
+                raw(shortcut, KEY_BOX64_STORE, false), (checked) -> { shortcut.putExtra(KEY_BOX64_STORE, checked ? "1" : null); shortcut.saveData(); });
+            panel.addView(boxDot);
+
             final android.widget.CheckBox special = new android.widget.CheckBox(context);
-            special.setText("\u26A1 Special settings (heavy game)\nAndroid gives this game the most RAM and processor from the start");
+            special.setText("\u26A1 Turbo (heavy game)\nAndroid gives this game the most RAM and processor from the start");
             special.setTextColor(Color.WHITE);
-            special.setChecked(isOn(shortcut));
+            special.setChecked(raw(shortcut, KEY, false));
             special.setOnCheckedChangeListener((b, checked) -> {
                 shortcut.putExtra(KEY, checked ? "1" : null);
                 if (checked && shortcut.getExtra(KEY_RAM).isEmpty()) {
@@ -6378,7 +6510,7 @@ public abstract class WindroidTurbo {
             final android.widget.CheckBox saver = new android.widget.CheckBox(context);
             saver.setText("\uD83D\uDDDC Texture memory saver\nStadiums and players use half the RAM (colors a little less smooth)");
             saver.setTextColor(Color.WHITE);
-            saver.setChecked(textureSaver(shortcut));
+            saver.setChecked(raw(shortcut, KEY_TEXTURE16, false));
             saver.setOnCheckedChangeListener((b, checked) -> {
                 shortcut.putExtra(KEY_TEXTURE16, checked ? "1" : null);
                 shortcut.saveData();
@@ -6388,7 +6520,7 @@ public abstract class WindroidTurbo {
             final android.widget.CheckBox half = new android.widget.CheckBox(context);
             half.setText("\uD83D\uDCD0 Lighter big textures\nBig stadium/player textures at half size: 4x less graphics memory (a little softer)");
             half.setTextColor(Color.WHITE);
-            half.setChecked(textureHalf(shortcut));
+            half.setChecked(raw(shortcut, KEY_TEXHALF, true));
             half.setOnCheckedChangeListener((b, checked) -> {
                 shortcut.putExtra(KEY_TEXHALF, checked ? null : "0");
                 shortcut.saveData();
@@ -6398,7 +6530,7 @@ public abstract class WindroidTurbo {
             final android.widget.CheckBox fast = new android.widget.CheckBox(context);
             fast.setText("\uD83D\uDE80 Save Box64 translations of the game itself\nRuns a copy of the game's .exe from inside Windroid (the game files stay where they are)");
             fast.setTextColor(Color.WHITE);
-            fast.setChecked(fastExe(shortcut));
+            fast.setChecked(raw(shortcut, KEY_FAST_EXE, true));
             fast.setOnCheckedChangeListener((b, checked) -> {
                 shortcut.putExtra(KEY_FAST_EXE, checked ? null : "0");
                 shortcut.saveData();
@@ -6408,7 +6540,7 @@ public abstract class WindroidTurbo {
             final android.widget.CheckBox fps = new android.widget.CheckBox(context);
             fps.setText("\uD83D\uDCCA FPS counter\nThe game's own frame counter, top left, from the first picture");
             fps.setTextColor(Color.WHITE);
-            fps.setChecked(fpsCounter(shortcut));
+            fps.setChecked(raw(shortcut, KEY_FPS, true));
             fps.setOnCheckedChangeListener((b, checked) -> {
                 shortcut.putExtra(KEY_FPS, checked ? null : "0");
                 shortcut.saveData();
@@ -6418,7 +6550,7 @@ public abstract class WindroidTurbo {
             final android.widget.CheckBox guard = new android.widget.CheckBox(context);
             guard.setText("\uD83D\uDEE1 RAM guard\nGraphics can't eat the game's RAM; background apps are closed when RAM runs low");
             guard.setTextColor(Color.WHITE);
-            guard.setChecked(ramGuard(shortcut));
+            guard.setChecked(raw(shortcut, KEY_RAM_GUARD, true));
             guard.setOnCheckedChangeListener((b, checked) -> {
                 shortcut.putExtra(KEY_RAM_GUARD, checked ? null : "0");
                 shortcut.saveData();
@@ -6434,7 +6566,25 @@ public abstract class WindroidTurbo {
             lp.setMargins(0, pad, 0, 0);
             panel.setTag("windroid");
             parent.addView(panel, parent.indexOfChild(tabs), lp);
-            arrangeTabs(context, parent, (com.google.android.material.tabs.TabLayout)tabs);
+            final com.google.android.material.tabs.TabLayout tabLayout = (com.google.android.material.tabs.TabLayout)tabs;
+            arrangeTabs(context, parent, tabLayout);
+
+            // everything after the switch is greyed out while it is off; the tab shows a blue dot when on
+            final Runnable refresh = () -> {
+                boolean on = master.isChecked();
+                for (int i = 0; i < panel.getChildCount(); i++) {
+                    android.view.View c = panel.getChildAt(i);
+                    if (c != master) { c.setAlpha(on ? 1f : 0.4f); c.setEnabled(on); }
+                }
+                com.google.android.material.tabs.TabLayout.Tab t = tabLayout.getTabAt(1);
+                if (t != null) t.setText(on ? "Special Settings \uD83D\uDD35" : "Special Settings \u25CB");
+            };
+            master.setOnCheckedChangeListener((b, checked) -> {
+                shortcut.putExtra(KEY_SPECIAL, checked ? "1" : "0");
+                shortcut.saveData();
+                refresh.run();
+            });
+            refresh.run();
 
             final String exe = shortcut.path != null ? new File(shortcut.path.replace('\\', '/')).getName().toLowerCase(Locale.ENGLISH) : "";
             new Thread(() -> {
@@ -6446,7 +6596,7 @@ public abstract class WindroidTurbo {
                     if (!exe.isEmpty() && f.getName().toLowerCase(Locale.ENGLISH).startsWith(exe)) game += f.length();
                 }
                 long textures = 0;
-                File[] tex = new File(context.getCacheDir(), "vortek").listFiles();
+                File[] tex = texStoreDir(context, shortcut).listFiles();
                 if (tex != null) for (File f : tex) textures += f.length();
                 long free = 0;
                 try {
@@ -6494,11 +6644,11 @@ public abstract class WindroidTurbo {
     public static final String KEY_TEXHALF = "windroidTexHalf";
 
     public static boolean textureHalf(Shortcut shortcut) {
-        return shortcut != null && !"0".equals(shortcut.getExtra(KEY_TEXHALF));
+        return special(shortcut) && raw(shortcut, KEY_TEXHALF, true);
     }
 
     public static boolean textureSaver(Shortcut shortcut) {
-        return shortcut != null && "1".equals(shortcut.getExtra(KEY_TEXTURE16));
+        return special(shortcut) && raw(shortcut, KEY_TEXTURE16, false);
     }
 
     // ------------------------------------------------------------- the game's .exe on C:
@@ -6612,7 +6762,8 @@ public abstract class WindroidTurbo {
     }
 
     public static boolean fastExe(Shortcut shortcut) {
-        return shortcut != null && !"0".equals(shortcut.getExtra(KEY_FAST_EXE));
+        // only useful (and only done) when this game's Box64 translations are kept
+        return special(shortcut) && raw(shortcut, KEY_FAST_EXE, true) && box64Store(shortcut);
     }
 
     public static String fastExePath(Context context, Shortcut shortcut, com.winlator.container.Container container) {
@@ -6676,7 +6827,7 @@ public abstract class WindroidTurbo {
     private static volatile long lastGuardNote;
 
     public static boolean ramGuard(Shortcut shortcut) {
-        return shortcut != null && !"0".equals(shortcut.getExtra(KEY_RAM_GUARD));
+        return special(shortcut) && raw(shortcut, KEY_RAM_GUARD, true);
     }
 
     private static void applyRamGuard(Context context, Shortcut shortcut, KeyValueSet dxwrapperConfig, KeyValueSet graphicsDriverConfig) {
@@ -6718,7 +6869,7 @@ public abstract class WindroidTurbo {
     public static void onLaunch(final Activity activity, final Shortcut shortcut, Win32AppWorkarounds workarounds,
                                 KeyValueSet dxwrapperConfig, KeyValueSet graphicsDriverConfig) {
         applyRamGuard(activity, shortcut, dxwrapperConfig, graphicsDriverConfig);
-        textureStore(activity, graphicsDriverConfig);
+        textureStore(activity, shortcut, graphicsDriverConfig);
         try {
             android.system.Os.setenv("WINDROID_TEXTURE16", textureSaver(shortcut) ? "1" : "0", true);
             android.system.Os.setenv("WINDROID_TEXHALF", textureHalf(shortcut) ? "1" : "0", true);
@@ -6913,11 +7064,40 @@ public abstract class WindroidTurbo {
     private static volatile String gameExe = null;
 
     // called when a game (or the computer) starts
+    // Every game keeps ITS OWN copy of the container's settings: changing the
+    // container (or another game) never changes a game that already ran or was
+    // saved. Winlator only kept the settings that differed from the container.
+    public static final String[] GAME_KEYS = {"screenSize", "graphicsDriver", "dxwrapper", "dxwrapperConfig", "graphicsDriverConfig",
+                                              "audioDriver", "audioDriverConfig", "wincomponents", "box64Preset"};
+
+    public static void freezeSettings(Shortcut shortcut) {
+        if (shortcut == null || shortcut.container == null) return;
+        try {
+            com.winlator.container.Container c = shortcut.container;
+            String[] values = {c.getScreenSize(), c.getGraphicsDriver(), c.getDXWrapper(), c.getDXWrapperConfig(), c.getGraphicsDriverConfig(),
+                               c.getAudioDriver(), c.getAudioDriverConfig(), c.getWinComponents(), c.getBox64Preset()};
+            boolean changed = false;
+            for (int i = 0; i < GAME_KEYS.length; i++) {
+                if (shortcut.getExtra(GAME_KEYS[i]).isEmpty() && values[i] != null && !values[i].isEmpty()) {
+                    shortcut.putExtra(GAME_KEYS[i], values[i]);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                shortcut.saveData();
+                WindroidDebugLogs.note("this game now keeps its own copy of the settings (the container can't change it any more)");
+            }
+        }
+        catch (Throwable e) {}
+    }
+
     public static void setGame(Shortcut shortcut) {
+        freezeSettings(shortcut);
         gameExe = shortcut != null && shortcut.path != null ? new File(shortcut.path.replace('\\', '/')).getName().toLowerCase(Locale.ENGLISH) : null;
         startCrashWatch();
-        String v = shortcut != null ? shortcut.getExtra(KEY_BOX64_VERSION) : "";
+        String v = special(shortcut) ? shortcut.getExtra(KEY_BOX64_VERSION) : "";
         box64Override = v.isEmpty() ? null : v;
+        box64StoreOn = box64Store(shortcut);
         if (box64Override != null) WindroidDebugLogs.note("Box64 version for this game: " + box64Override);
     }
 
@@ -6926,6 +7106,9 @@ public abstract class WindroidTurbo {
     public static boolean box64Testing(Context context) {
         return box64Override != null && androidx.preference.PreferenceManager.getDefaultSharedPreferences(context).getBoolean(WindroidDebugLogs.PREF_KEY, false);
     }
+
+    // this game keeps its Box64 translations (blue dot): BOX64_DYNACACHE=1 and autosave
+    public static volatile boolean box64StoreOn;
 
     // Box64 version used now: the game's own, else the one in Settings
     private static volatile String usedBox64 = "";
@@ -6974,7 +7157,7 @@ public abstract class WindroidTurbo {
     public static final String KEY_NO_VIDEOS = "windroidNoVideos";
 
     public static boolean videosOff(Shortcut shortcut) {
-        return shortcut != null && "1".equals(shortcut.getExtra(KEY_NO_VIDEOS));
+        return special(shortcut) && raw(shortcut, KEY_NO_VIDEOS, false);
     }
 
     // Wine's video decoding (winegstreamer) is turned off for this game's .exe
@@ -6992,7 +7175,7 @@ public abstract class WindroidTurbo {
             else registry.removeValue(key, "winegstreamer");
             // Windows version for this game only (Wine: AppDefaults\<game.exe>\Version)
             String appKey = "Software\\Wine\\AppDefaults\\" + exe;
-            String win = shortcut.getExtra(KEY_WIN_VERSION);
+            String win = special(shortcut) ? shortcut.getExtra(KEY_WIN_VERSION) : "";
             if (win.isEmpty()) registry.removeValue(appKey, "Version");
             else {
                 registry.setStringValue(appKey, "Version", win);
@@ -7241,7 +7424,7 @@ def patch_turbo():
          '        com.winlator.core.WindroidTurbo.setRootDir(environment.getRootFS().getRootDir());\n'
          '        File windroidDynaCache = new File(environment.getRootFS().getRootDir(), "home/xuser/.cache/box64");\n'
          '        windroidDynaCache.mkdirs();\n'
-         '        envVars.put("BOX64_DYNACACHE", "1");\n'
+         '        envVars.put("BOX64_DYNACACHE", com.winlator.core.WindroidTurbo.box64StoreOn ? "1" : "0");   // per game (blue dot)\n'
          '        envVars.put("BOX64_DYNACACHE_FOLDER", windroidDynaCache.getPath());\n'
          '        envVars.put("BOX64_DYNACACHE_LIMIT", "2048");\n'
          '        if (box64Logs == 0 && com.winlator.core.WindroidTurbo.box64Testing(context)) {\n'
@@ -9018,6 +9201,43 @@ def patch_vortek_half():
          "    }\n"
          "    vulkanWrapper.vkCmdCopyImage2(commandBuffer, &copyImageInfo);\n"),
     ])
+    # each game's texture store: its own folder (set by Windroid), not the app's cache
+    # folder (Android empties that one by itself when it grows: PES lost 3 GB that way)
+    with open(td, encoding="utf-8") as f:
+        text = f.read()
+    pairs = [
+        ('static int windroidTexHalf = -1;\n',
+         'static const char* windroidCacheDir(void) {\n'
+         '    const char* dir = getenv("WINDROID_TEXSTORE_DIR");\n'
+         '    return (dir && dir[0]) ? dir : NULL;\n'
+         '}\n\n'
+         'static int windroidTexHalf = -1;\n'),
+        ('    char filename[128] = {0};\n    sprintf(filename, CACHE_DIR "/%lx-',
+         '    char filename[1024] = {0};\n    if (!windroidCacheDir()) return false;\n    sprintf(filename, "%s/%lx-'),
+        ('    char filename[128] = {0};\n    sprintf(filename, CACHE_DIR "/%lx-',
+         '    char filename[1024] = {0};\n    sprintf(filename, "%s/%lx-'),
+        ('.imd", hash, image->width', '.imd", windroidCacheDir(), hash, image->width'),
+        ('    createDirectory(CACHE_DIR);\n    size_t size', '    createDirectory((char*)windroidCacheDir());\n    size_t size'),
+        ('    if (textureDecoder->imageCacheSize == 0) return;\n    createDirectory(CACHE_DIR);\n',
+         '    if (textureDecoder->imageCacheSize == 0 || !windroidCacheDir()) return;\n'
+         '    createDirectory((char*)windroidCacheDir());\n'
+         '    char sizeFile[1024] = {0};\n'
+         '    sprintf(sizeFile, "%s/.cache-size", windroidCacheDir());\n'),
+        ('fileGetContents(CACHE_DIR "/.cache-size", NULL, NULL)', 'fileGetContents(sizeFile, NULL, NULL)'),
+        ('findFirstFile(CACHE_DIR, &fileInfo)', 'findFirstFile((char*)windroidCacheDir(), &fileInfo)'),
+        ('filePutContents(CACHE_DIR "/.cache-size", value', 'filePutContents(sizeFile, value'),
+    ]
+    for old, new in pairs:
+        if old.startswith('    char filename[128]') and 'return false' in new:
+            assert old in text; text = text.replace(old, new, 1)   # readCachedImage (first)
+        elif old.startswith('    char filename[128]'):
+            assert old in text; text = text.replace(old, new, 1)   # writeImageToCache (second)
+        else:
+            assert old in text, old
+            text = text.replace(old, new)
+    assert all("CACHE_DIR" not in l for l in text.splitlines() if not l.startswith("#define")), "Vortek cache dir still used"
+    with open(td, "w", encoding="utf-8") as f:
+        f.write(text)
     log("Vortek: big textures (1024+) at half size when 'Lighter big textures' is on (4x less memory)")
 
 def patch_vortek_bc7():
@@ -9175,6 +9395,21 @@ def patch_game_tabs():
     with open(layout, "w", encoding="utf-8") as f:
         f.write(text)
     log("game settings: beige tabs")
+
+    # OK in a game's settings saves EVERY value in the game (Winlator saved only the
+    # ones that differed from the container, so changing the container changed the game)
+    import re
+    dialog = os.path.join(MAIN, "java", "com", "winlator", "contentdialog", "ShortcutSettingsDialog.java")
+    with open(dialog, encoding="utf-8") as f:
+        text = f.read()
+    pattern = re.compile(r'shortcut\.putExtra\("(screenSize|graphicsDriver|dxwrapper|dxwrapperConfig|graphicsDriverConfig|audioDriver|audioDriverConfig|wincomponents|box64Preset)", '
+                         r'!(\w+)\.equals\(shortcut\.container\.get\w+\(\)\) ?\? \2 : null\);')
+    text, n = pattern.subn(r'shortcut.putExtra("\1", \2);   // Windroid: always kept in the game', text)
+    if n != 9:
+        sys.exit(f"[windroid] ERROR: game settings save changed ({n}/9)")
+    with open(dialog, "w", encoding="utf-8") as f:
+        f.write(text)
+    log("game settings: each game keeps all its own settings (the container can't change them)")
 
 
 def patch_preloader():
