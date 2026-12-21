@@ -1572,7 +1572,7 @@ def patch_file_manager():
     ), (
         "        rootView.addView(xServerView);\n",
         "        rootView.addView(xServerView);\n"
-        "        com.winlator.core.WindroidDesktop.addCover(this, rootView, shortcut == null && !getIntent().hasExtra(\"exec_path\"));\n",
+        "        com.winlator.core.WindroidDesktop.addCover(this, rootView, shortcut == null && !getIntent().hasExtra(\"exec_path\") && !getIntent().getBooleanExtra(\"generate_wineprefix\", false));\n",
     ), (
         "        preloaderDialog.show(R.string.starting_up);\n",
         "        preloaderDialog.show(R.string.starting_up);\n"
@@ -9606,6 +9606,25 @@ def patch_proton():
     edit(os.path.join(java, "SettingsFragment.java"), [
         ("        if (MainActivity.DEBUG_MODE) {\n            view.findViewById(R.id.LLWineInstallation).setVisibility(View.VISIBLE);\n        }\n",
          "        view.findViewById(R.id.LLWineInstallation).setVisibility(View.VISIBLE);   // Windroid: always (Proton Wine)\n"),
+    ])
+    # Installing a Wine: everything Wine prints goes to Download/Windroid/wine_install_log.txt
+    # (an install that fails was silent), and the Wine settings window that
+    # finishes the install is announced (press OK in it)
+    edit(os.path.join(java, "core", "WineInstaller.java"), [
+        ("        guestProgramLauncherComponent.setTerminationCallback((status) -> Executors.newSingleThreadExecutor().execute(() -> {\n"
+         "            if (status > 0) {\n",
+         "        final java.io.File windroidLog = new java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), \"Windroid/wine_install_log.txt\");\n"
+         "        windroidLog.getParentFile().mkdirs();\n"
+         "        FileUtils.writeString(windroidLog, \"Installing \" + wineInfo + \" (\" + wineInfo.path + \")\\n\");\n"
+         "        final Callback<String> windroidLogLine = (line) -> {\n"
+         "            try (java.io.FileWriter w = new java.io.FileWriter(windroidLog, true)) { w.write(line + \"\\n\"); } catch (Exception e) {}\n"
+         "        };\n"
+         "        ProcessHelper.addDebugCallback(windroidLogLine);\n"
+         "        activity.runOnUiThread(() -> android.widget.Toast.makeText(activity, \"Preparing Wine... when the Wine settings window opens, press OK in it\", android.widget.Toast.LENGTH_LONG).show());\n"
+         "        guestProgramLauncherComponent.setTerminationCallback((status) -> Executors.newSingleThreadExecutor().execute(() -> {\n"
+         "            ProcessHelper.removeDebugCallback(windroidLogLine);\n"
+         "            windroidLogLine.call(\"--- finished, status \" + status);\n"
+         "            if (status > 0) {\n"),
     ])
     log("Settings > Install Wine: download Proton Wine 11 (GameNative) or a file")
 
