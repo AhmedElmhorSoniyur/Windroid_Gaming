@@ -9450,7 +9450,9 @@ import java.util.Locale;
 // (the one that runs with Box64, like Windroid's own Wine) and installs it the
 // normal Winlator way. Then a container can be made with it.
 public final class WindroidProton {
-    private static final String LATEST = "https://api.github.com/repos/GameNative/proton-wine/releases/latest";
+    // all releases (GameNative marks them "testing", so ".../releases/latest" finds none)
+    private static final String RELEASES = "https://api.github.com/repos/GameNative/proton-wine/releases?per_page=10";
+    private static final String SITE = "https://github.com/GameNative/proton-wine";
 
     private WindroidProton() {}
 
@@ -9475,6 +9477,61 @@ public final class WindroidProton {
         return c;
     }
 
+    private static String readAll(String url) throws Exception {
+        HttpURLConnection c = open(url);
+        int code = c.getResponseCode();
+        if (code != 200) throw new Exception(url + " answered " + code);
+        try (InputStream in = c.getInputStream()) {
+            return new String(StreamUtils.copyToByteArray(in), "UTF-8");
+        }
+    }
+
+    // the Winlator "Wine type" package: proton-wine-<version>-x86_64.wcp.xz
+    private static boolean wanted(String name, int pass) {
+        String n = name.toLowerCase(Locale.ENGLISH);
+        return n.contains("x86_64") && n.endsWith(".xz") && (pass == 1 || n.startsWith("proton-wine"));
+    }
+
+    // {url, name, size, release}: first GitHub's list of releases, else the web pages
+    private static String[] findPackage(Activity activity, final TextView text) throws Exception {
+        String apiError;
+        try {
+            JSONArray releases = new JSONArray(readAll(RELEASES));
+            for (int pass = 0; pass < 2; pass++) {
+                for (int r = 0; r < releases.length(); r++) {
+                    JSONObject release = releases.getJSONObject(r);
+                    JSONArray assets = release.getJSONArray("assets");
+                    for (int i = 0; i < assets.length(); i++) {
+                        JSONObject a = assets.getJSONObject(i);
+                        if (wanted(a.getString("name"), pass))
+                            return new String[]{a.getString("browser_download_url"), a.getString("name"), String.valueOf(a.optLong("size")), release.optString("tag_name")};
+                    }
+                }
+            }
+            apiError = "no x86_64 .xz package in the newest releases";
+        }
+        catch (Throwable e) {
+            apiError = e.getMessage();
+        }
+        activity.runOnUiThread(() -> text.setText("Looking on the releases page..."));
+        // the same thing from the web pages (when GitHub's list answers "too many requests")
+        String feed = readAll(SITE + "/releases.atom");
+        java.util.regex.Matcher tags = java.util.regex.Pattern.compile("/releases/tag/([^\"<&]+)").matcher(feed);
+        while (tags.find()) {
+            String tag = tags.group(1);
+            String page = readAll(SITE + "/releases/expanded_assets/" + tag);
+            java.util.regex.Matcher links = java.util.regex.Pattern.compile("href=\"(/GameNative/proton-wine/releases/download/[^\"]+)\"").matcher(page);
+            String best = null;
+            while (links.find()) {
+                String link = links.group(1), file = link.substring(link.lastIndexOf('/') + 1);
+                if (wanted(file, 0)) { best = link; break; }
+                if (best == null && wanted(file, 1)) best = link;
+            }
+            if (best != null) return new String[]{"https://github.com" + best, best.substring(best.lastIndexOf('/') + 1), "0", tag};
+        }
+        throw new Exception("no Proton Wine package found (" + apiError + ")");
+    }
+
     private static void download(final Activity activity, final Callback<Uri> downloaded) {
         final TextView text = new TextView(activity);
         int pad = Math.round(20 * activity.getResources().getDisplayMetrics().density);
@@ -9485,31 +9542,10 @@ public final class WindroidProton {
             String error = null;
             File file = new File(activity.getCacheDir(), "proton-wine.wcp.xz");
             try {
-                HttpURLConnection c = open(LATEST);
-                String json;
-                try (InputStream in = c.getInputStream()) {
-                    json = new String(StreamUtils.copyToByteArray(in), "UTF-8");
-                }
-                JSONObject release = new JSONObject(json);
-                JSONArray assets = release.getJSONArray("assets");
-                String url = null, name = null;
-                long size = 0;
-                // "Wine type" package for Winlator: proton-wine-<ver>-x86_64.wcp.xz
-                for (int pass = 0; pass < 2 && url == null; pass++) {
-                    for (int i = 0; i < assets.length(); i++) {
-                        JSONObject a = assets.getJSONObject(i);
-                        String n = a.getString("name").toLowerCase(Locale.ENGLISH);
-                        boolean ok = n.contains("x86_64") && n.endsWith(".xz") && (pass == 1 || n.startsWith("proton-wine"));
-                        if (ok) {
-                            url = a.getString("browser_download_url");
-                            name = a.getString("name");
-                            size = a.optLong("size");
-                            break;
-                        }
-                    }
-                }
-                if (url == null) throw new Exception("no x86_64 Wine package in release " + release.optString("tag_name"));
-                final String shown = name + " (" + release.optString("tag_name") + ")";
+                String[] found = findPackage(activity, text);
+                String url = found[0], name = found[1];
+                long size = Long.parseLong(found[2]);
+                final String shown = name + " (" + found[3] + ")";
                 HttpURLConnection d = open(url);
                 long total = size > 0 ? size : d.getContentLengthLong();
                 try (InputStream in = d.getInputStream(); FileOutputStream out = new FileOutputStream(file)) {
