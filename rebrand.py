@@ -9456,6 +9456,47 @@ public final class WindroidProton {
 
     private WindroidProton() {}
 
+    // A Wine built for a normal Linux PC (Kron4ek's Proton, ...) keeps its server
+    // files in /tmp, and Android has no /tmp: the install stopped with
+    // "wineserver: mkdir /tmp/.wine-10317: No such file or directory".
+    // Wine always goes into its own folder (the prefix) before it uses that path,
+    // so "/tmp/.wine-%u" becomes "./.wine-%u" (inside the prefix, like Wine's own
+    // Android build does). Same file size; only wineserver and ntdll.so change.
+    public static void fixForAndroid(File wineDir) {
+        String[] names = {"bin/wineserver", "lib/wine/x86_64-unix/wineserver", "lib/wine/x86_64-unix/ntdll.so",
+                          "lib/wine/i386-unix/ntdll.so", "lib64/wine/x86_64-unix/ntdll.so", "lib64/wine/x86_64-unix/wineserver"};
+        for (String name : names) {
+            File f = new File(wineDir, name);
+            try {
+                if (!f.isFile() || java.nio.file.Files.isSymbolicLink(f.toPath())) continue;
+                byte[] data = java.nio.file.Files.readAllBytes(f.toPath());
+                byte[] find = "/tmp/.wine-%u".getBytes("US-ASCII");
+                int changed = 0;
+                for (int i = 0; i + find.length <= data.length; i++) {
+                    boolean hit = true;
+                    for (int j = 0; j < find.length && hit; j++) hit = data[i + j] == find[j];
+                    if (!hit) continue;
+                    int end = i;
+                    while (end < data.length && data[end] != 0) end++;
+                    // "/tmp/.wine-%u..." -> "./.wine-%u..." + 3 zero bytes
+                    byte[] rest = java.util.Arrays.copyOfRange(data, i + 5, end);
+                    data[i] = '.';
+                    data[i + 1] = '/';
+                    System.arraycopy(rest, 0, data, i + 2, rest.length);
+                    for (int k = i + 2 + rest.length; k < end; k++) data[k] = 0;
+                    changed++;
+                    i = end;
+                }
+                if (changed > 0) {
+                    java.nio.file.Files.write(f.toPath(), data);
+                    f.setExecutable(true, false);
+                    WindroidDebugLogs.note("Wine made ready for Android (no /tmp): " + name);
+                }
+            }
+            catch (Throwable e) {}
+        }
+    }
+
     public static void choose(final Activity activity, final Runnable fromFile, final Callback<Uri> downloaded) {
         String[] items = {"\u2B07 Proton Wine 11 (download the newest, x86_64)", "\uD83D\uDCC1 From a file on the phone"};
         new AlertDialog.Builder(activity)
@@ -9611,6 +9652,9 @@ def patch_proton():
     # (an install that fails was silent), and the Wine settings window that
     # finishes the install is announced (press OK in it)
     edit(os.path.join(java, "core", "WineInstaller.java"), [
+        ('        File wineBin = new File(binDir, "wine");\n',
+         '        WindroidProton.fixForAndroid(wineDir);   // Windroid: Wine built for a PC (no /tmp on Android)\n'
+         '        File wineBin = new File(binDir, "wine");\n'),
         ("        guestProgramLauncherComponent.setTerminationCallback((status) -> Executors.newSingleThreadExecutor().execute(() -> {\n"
          "            if (status > 0) {\n",
          "        final java.io.File windroidLog = new java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), \"Windroid/wine_install_log.txt\");\n"
