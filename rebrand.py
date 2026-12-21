@@ -41,6 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OLD_ID, NEW_ID = "com.winlator", "com.windroid"
 OLD_PATH, NEW_PATH = b"/data/data/com.winlator", b"/data/data/com.windroid"
 APP_NAME = "Windroid Gaming"
+LAUNCHER_NAME = "Windroid"   # the name under the icon (the full name is cut on the home screen)
 assert len(OLD_PATH) == len(NEW_PATH), "paths must keep the same length"
 
 
@@ -152,7 +153,7 @@ def patch_names():
         p = os.path.join(res, d, "strings.xml")
         if d.startswith("values") and os.path.isfile(p):
             edit(p, [('<string name="app_name">Winlator</string>',
-                      f'<string name="app_name">{APP_NAME}</string>')], required=False)
+                      f'<string name="app_name">{LAUNCHER_NAME}</string>')], required=False)
 
     # Winlator 11.0 has no FileProvider: add one (used by Debug Logs -> Share)
     edit(os.path.join(MAIN, "AndroidManifest.xml"), [(
@@ -5670,7 +5671,7 @@ public abstract class WindroidGameDB {
     private static final String ASSET = "windroid/game_settings.json";
     private static final String[] KEYS = {"screenSize", "graphicsDriver", "graphicsDriverConfig", "dxwrapper", "dxwrapperConfig",
         "audioDriver", "audioDriverConfig", "forceFullscreen", "wincomponents", "envVars", "box64Preset", "controlsProfile",
-        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf", "windroidFastExe", "windroidFps"};
+        "dinputMapperType", "preferredInputApi", "execArgs", "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf", "windroidFastExe", "windroidFps", "windroidOldGame", "windroidSpecial", "windroidTexStore", "windroidBox64Store"};
 
     public static File localFile() {
         File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Windroid");
@@ -5752,7 +5753,7 @@ public abstract class WindroidGameDB {
             settings.put("wincomponents", shortcut.getExtra("wincomponents", c.getWinComponents()));
             settings.put("box64Preset", shortcut.getExtra("box64Preset", c.getBox64Preset()));
             for (String k : new String[]{"forceFullscreen", "envVars", "controlsProfile", "dinputMapperType", "preferredInputApi", "execArgs",
-                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf", "windroidFastExe", "windroidFps"}) {
+                                         "windroidTurbo", "windroidTurboCpu", "windroidTurboRam", "windroidNoVideos", "box64Version", "windroidWinVersion", "windroidTexture16", "windroidRamGuard", "windroidTexHalf", "windroidFastExe", "windroidFps", "windroidOldGame", "windroidSpecial", "windroidTexStore", "windroidBox64Store"}) {
                 String value = shortcut.getExtra(k);
                 if (!value.isEmpty()) settings.put(k, value);
             }
@@ -6151,7 +6152,25 @@ public abstract class WindroidTurbo {
         return special(shortcut) && raw(shortcut, KEY_FPS, true);
     }
 
+    // Old games (1995-2002, Road Rash...): Box64 runs them exactly like a real old PC
+    // instead of fast: real x87 rounding and precision (fast rounding turns a float
+    // into a wrong whole number -> a wrong address -> "page fault"), a 1 GHz time
+    // counter (old games measure the CPU with it), one CPU core, careful flags.
+    public static final String KEY_OLD_GAME = "windroidOldGame";
+
+    public static boolean oldGame(Shortcut shortcut) {
+        return special(shortcut) && raw(shortcut, KEY_OLD_GAME, false);
+    }
+
     public static void envVars(Shortcut shortcut, EnvVars envVars) {
+        if (oldGame(shortcut)) {
+            String[][] fixes = {{"BOX64_DYNAREC_FASTROUND", "0"}, {"BOX64_DYNAREC_FASTNAN", "0"}, {"BOX64_DYNAREC_X87DOUBLE", "1"},
+                                {"BOX64_DYNAREC_SAFEFLAGS", "2"}, {"BOX64_DYNAREC_STRONGMEM", "1"}, {"BOX64_DYNAREC_BIGBLOCK", "0"},
+                                {"BOX64_DYNAREC_CALLRET", "0"}, {"BOX64_RDTSC_1GHZ", "1"}, {"BOX64_MAXCPU", "1"},
+                                {"WINE_CPU_TOPOLOGY", "1:0"}, {"WINE_LARGE_ADDRESS_AWARE", "0"}};
+            for (String[] f : fixes) envVars.put(f[0], f[1]);
+            WindroidDebugLogs.note("old game fixes ON (exact x87 math, 1 GHz timer, one CPU core)");
+        }
         if (fpsCounter(shortcut) && !envVars.has("DXVK_HUD")) envVars.put("DXVK_HUD", "fps");   // the game's own frame counter
         if (!isOn(shortcut)) return;
         if (ramGB(shortcut) >= 3 && !envVars.has("WINE_LARGE_ADDRESS_AWARE")) envVars.put("WINE_LARGE_ADDRESS_AWARE", "1");
@@ -6378,7 +6397,8 @@ public abstract class WindroidTurbo {
     // Game settings: tabs  General | Special Settings | Win Components | Environment Variables | Advanced
     //   General          = name, screen size, graphics, DX wrapper, audio (the settings above the tabs)
     //   Special Settings = everything Windroid adds (Save/Default, Turbo, videos, Box64, Windows, the panel)
-    private static void arrangeTabs(Context context, android.view.ViewGroup content, final com.google.android.material.tabs.TabLayout tabLayout) {
+    private static LinearLayout arrangeTabs(Context context, android.view.ViewGroup content, final com.google.android.material.tabs.TabLayout tabLayout) {
+        LinearLayout specialPage = null;
         try {
             final int[] oldTabs = {com.winlator.R.id.LLTabWinComponents, com.winlator.R.id.LLTabEnvVars, com.winlator.R.id.LLTabAdvanced};
             final LinearLayout general = new LinearLayout(context), special = new LinearLayout(context);
@@ -6400,6 +6420,7 @@ public abstract class WindroidTurbo {
             content.addView(tabLayout, 0);
             content.addView(general, 1, new LinearLayout.LayoutParams(-1, -2));
             content.addView(special, 2, new LinearLayout.LayoutParams(-1, -2));
+            specialPage = special;
 
             tabLayout.addTab(tabLayout.newTab().setText("General"), 0);
             tabLayout.addTab(tabLayout.newTab().setText("Special Settings"), 1);
@@ -6426,6 +6447,15 @@ public abstract class WindroidTurbo {
         }
         catch (Throwable e) {
             android.util.Log.e("Windroid", "arrangeTabs", e);
+        }
+        return specialPage;
+    }
+
+    private static void setTreeEnabled(android.view.View v, boolean on) {
+        v.setEnabled(on);
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup)v;
+            for (int i = 0; i < g.getChildCount(); i++) setTreeEnabled(g.getChildAt(i), on);
         }
     }
 
@@ -6471,20 +6501,6 @@ public abstract class WindroidTurbo {
             bg.setStroke(Math.round(density), 0xff2a4bb5);
             bg.setCornerRadius(8 * density);
             panel.setBackground(bg);
-
-            // the blue switch: Special Settings on/off for this game
-            final android.widget.Switch master = new android.widget.Switch(context);
-            master.setText("\u25CF Special Settings for this game");
-            master.setTextColor(Color.WHITE);
-            master.setTextSize(16);
-            master.setTypeface(null, android.graphics.Typeface.BOLD);
-            master.setChecked(special(shortcut));
-            tint(master, 0xff2f6bff);
-            panel.addView(master);
-            final TextView masterHint = new TextView(context);
-            masterHint.setTextColor(0xff9fb0c8);
-            masterHint.setText("Off: this game runs like plain Winlator - nothing below is used");
-            panel.addView(masterHint);
 
             final android.widget.CheckBox texDot = blueDot(context, "\uD83D\uDD35 Keep decoded textures (stadiums, players) for this game",
                 raw(shortcut, KEY_TEX_STORE, false), (checked) -> { shortcut.putExtra(KEY_TEX_STORE, checked ? "1" : null); shortcut.saveData(); });
@@ -6547,6 +6563,16 @@ public abstract class WindroidTurbo {
             });
             panel.addView(fps);
 
+            final android.widget.CheckBox old = new android.widget.CheckBox(context);
+            old.setText("\uD83D\uDD79 Old game fixes (1995-2002)\nExact math and timing like an old PC, one CPU core (Road Rash, ...)");
+            old.setTextColor(Color.WHITE);
+            old.setChecked(raw(shortcut, KEY_OLD_GAME, false));
+            old.setOnCheckedChangeListener((b, checked) -> {
+                shortcut.putExtra(KEY_OLD_GAME, checked ? "1" : null);
+                shortcut.saveData();
+            });
+            panel.addView(old);
+
             final android.widget.CheckBox guard = new android.widget.CheckBox(context);
             guard.setText("\uD83D\uDEE1 RAM guard\nGraphics can't eat the game's RAM; background apps are closed when RAM runs low");
             guard.setTextColor(Color.WHITE);
@@ -6567,23 +6593,47 @@ public abstract class WindroidTurbo {
             panel.setTag("windroid");
             parent.addView(panel, parent.indexOfChild(tabs), lp);
             final com.google.android.material.tabs.TabLayout tabLayout = (com.google.android.material.tabs.TabLayout)tabs;
-            arrangeTabs(context, parent, tabLayout);
+            final LinearLayout page = arrangeTabs(context, parent, tabLayout);
 
-            // everything after the switch is greyed out while it is off; the tab shows a blue dot when on
+            // the blue mark on top of the Special Settings page: tap = off (mark goes away,
+            // the whole page is greyed out and not used), tap again = blue, the page works
+            final TextView master = new TextView(context);
+            master.setTextSize(17);
+            master.setTypeface(null, android.graphics.Typeface.BOLD);
+            master.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            master.setPadding(pad, pad, pad, pad);
+            final boolean[] state = {special(shortcut)};
             final Runnable refresh = () -> {
-                boolean on = master.isChecked();
-                for (int i = 0; i < panel.getChildCount(); i++) {
-                    android.view.View c = panel.getChildAt(i);
-                    if (c != master) { c.setAlpha(on ? 1f : 0.4f); c.setEnabled(on); }
+                boolean on = state[0];
+                android.graphics.drawable.GradientDrawable mbg = new android.graphics.drawable.GradientDrawable();
+                mbg.setCornerRadius(8 * density);
+                mbg.setColor(on ? 0xff1d4fd8 : 0xff2b2f36);
+                master.setBackground(mbg);
+                master.setTextColor(on ? Color.WHITE : 0xff9aa3ad);
+                master.setText(on ? "\uD83D\uDD35  Special Settings: ON\n      tap to turn off (the game runs like plain Winlator)"
+                                  : "\u26AA  Special Settings: OFF\n      tap to turn on");
+                if (page != null) {
+                    for (int i = 0; i < page.getChildCount(); i++) {
+                        android.view.View c = page.getChildAt(i);
+                        if (c == master) continue;
+                        c.setAlpha(on ? 1f : 0.35f);
+                        setTreeEnabled(c, on);
+                    }
                 }
                 com.google.android.material.tabs.TabLayout.Tab t = tabLayout.getTabAt(1);
-                if (t != null) t.setText(on ? "Special Settings \uD83D\uDD35" : "Special Settings \u25CB");
+                if (t != null) t.setText(on ? "Special Settings \uD83D\uDD35" : "Special Settings \u26AA");
             };
-            master.setOnCheckedChangeListener((b, checked) -> {
-                shortcut.putExtra(KEY_SPECIAL, checked ? "1" : "0");
+            master.setOnClickListener((v) -> {
+                state[0] = !state[0];
+                shortcut.putExtra(KEY_SPECIAL, state[0] ? "1" : "0");
                 shortcut.saveData();
                 refresh.run();
             });
+            if (page != null) {
+                LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
+                mlp.setMargins(0, pad, 0, pad);
+                page.addView(master, 0, mlp);
+            }
             refresh.run();
 
             final String exe = shortcut.path != null ? new File(shortcut.path.replace('\\', '/')).getName().toLowerCase(Locale.ENGLISH) : "";
@@ -9377,6 +9427,147 @@ def patch_vortek_bc7():
 # ---------------------------------------------------------------------
 # 26) "Starting up..." box: black, white text, navy circle
 # ---------------------------------------------------------------------
+PROTON_JAVA = r'''package com.winlator.core;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.net.Uri;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Locale;
+
+// Windroid Gaming - Proton Wine (Valve's Proton 11 Wine, built for Winlator-type
+// apps by the GameNative project: github.com/GameNative/proton-wine).
+// "Install Wine" in Settings now offers to download the newest x86_64 build
+// (the one that runs with Box64, like Windroid's own Wine) and installs it the
+// normal Winlator way. Then a container can be made with it.
+public final class WindroidProton {
+    private static final String LATEST = "https://api.github.com/repos/GameNative/proton-wine/releases/latest";
+
+    private WindroidProton() {}
+
+    public static void choose(final Activity activity, final Runnable fromFile, final Callback<Uri> downloaded) {
+        String[] items = {"\u2B07 Proton Wine 11 (download the newest, x86_64)", "\uD83D\uDCC1 From a file on the phone"};
+        new AlertDialog.Builder(activity)
+            .setTitle("Install Wine")
+            .setItems(items, (d, which) -> {
+                if (which == 0) download(activity, downloaded);
+                else fromFile.run();
+            })
+            .show();
+    }
+
+    private static HttpURLConnection open(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection)new URL(url).openConnection();
+        c.setRequestProperty("User-Agent", "Windroid-Gaming");
+        c.setRequestProperty("Accept", "application/vnd.github+json");
+        c.setConnectTimeout(20000);
+        c.setReadTimeout(60000);
+        c.setInstanceFollowRedirects(true);
+        return c;
+    }
+
+    private static void download(final Activity activity, final Callback<Uri> downloaded) {
+        final TextView text = new TextView(activity);
+        int pad = Math.round(20 * activity.getResources().getDisplayMetrics().density);
+        text.setPadding(pad, pad, pad, pad);
+        text.setText("Looking for the newest Proton Wine...");
+        final AlertDialog dialog = new AlertDialog.Builder(activity).setTitle("Proton Wine").setView(text).setCancelable(false).show();
+        new Thread(() -> {
+            String error = null;
+            File file = new File(activity.getCacheDir(), "proton-wine.wcp.xz");
+            try {
+                HttpURLConnection c = open(LATEST);
+                String json;
+                try (InputStream in = c.getInputStream()) {
+                    json = new String(StreamUtils.copyToByteArray(in), "UTF-8");
+                }
+                JSONObject release = new JSONObject(json);
+                JSONArray assets = release.getJSONArray("assets");
+                String url = null, name = null;
+                long size = 0;
+                // "Wine type" package for Winlator: proton-wine-<ver>-x86_64.wcp.xz
+                for (int pass = 0; pass < 2 && url == null; pass++) {
+                    for (int i = 0; i < assets.length(); i++) {
+                        JSONObject a = assets.getJSONObject(i);
+                        String n = a.getString("name").toLowerCase(Locale.ENGLISH);
+                        boolean ok = n.contains("x86_64") && n.endsWith(".xz") && (pass == 1 || n.startsWith("proton-wine"));
+                        if (ok) {
+                            url = a.getString("browser_download_url");
+                            name = a.getString("name");
+                            size = a.optLong("size");
+                            break;
+                        }
+                    }
+                }
+                if (url == null) throw new Exception("no x86_64 Wine package in release " + release.optString("tag_name"));
+                final String shown = name + " (" + release.optString("tag_name") + ")";
+                HttpURLConnection d = open(url);
+                long total = size > 0 ? size : d.getContentLengthLong();
+                try (InputStream in = d.getInputStream(); FileOutputStream out = new FileOutputStream(file)) {
+                    byte[] buf = new byte[1 << 16];
+                    long done = 0, lastShown = 0;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        done += n;
+                        if (done - lastShown > (2 << 20)) {
+                            lastShown = done;
+                            final String line = shown + "\n" + (done >> 20) + " MB" + (total > 0 ? " of " + (total >> 20) + " MB" : "");
+                            activity.runOnUiThread(() -> text.setText(line));
+                        }
+                    }
+                }
+                WindroidDebugLogs.note("Proton Wine downloaded: " + shown);
+            }
+            catch (Throwable e) {
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
+                file.delete();
+            }
+            final String err = error;
+            activity.runOnUiThread(() -> {
+                dialog.dismiss();
+                if (err != null) {
+                    new AlertDialog.Builder(activity).setTitle("Proton Wine")
+                        .setMessage("Download failed:\n" + err + "\n\nYou can download it yourself from github.com/GameNative/proton-wine (Releases, the x86_64 .wcp.xz file) and choose \"From a file\".")
+                        .setPositiveButton(android.R.string.ok, null).show();
+                }
+                else downloaded.call(Uri.fromFile(file));
+            });
+        }).start();
+    }
+}
+'''
+
+
+def patch_proton():
+    java = os.path.join(MAIN, "java", "com", "winlator")
+    with open(os.path.join(java, "core", "WindroidProton.java"), "w", encoding="utf-8") as f:
+        f.write(PROTON_JAVA)
+    edit(os.path.join(java, "SettingsFragment.java"), [
+        ("        view.findViewById(R.id.BTInstallWine).setOnClickListener((v) -> selectWineFileForInstall());\n",
+         "        view.findViewById(R.id.BTInstallWine).setOnClickListener((v) -> com.winlator.core.WindroidProton.choose(getActivity(), () -> selectWineFileForInstall(true), (uri) -> {\n"
+         "            selectWineFileForInstall(false);\n"
+         "            if (selectWineFileCallback != null) selectWineFileCallback.call(uri);\n"
+         "        }));\n"),
+        ("    private void selectWineFileForInstall() {\n        final Context context = getContext();\n",
+         "    private void selectWineFileForInstall() {\n        selectWineFileForInstall(true);\n    }\n\n"
+         "    // Windroid: pick=false only prepares the install (Proton Wine was downloaded)\n"
+         "    private void selectWineFileForInstall(boolean pick) {\n        final Context context = getContext();\n"),
+        ("        intent.setType(\"*/*\");\n        getActivity().startActivityFromFragment(this, intent, MainActivity.OPEN_FILE_REQUEST_CODE);\n    }\n",
+         "        intent.setType(\"*/*\");\n        if (pick) getActivity().startActivityFromFragment(this, intent, MainActivity.OPEN_FILE_REQUEST_CODE);\n    }\n"),
+    ])
+    log("Settings > Install Wine: download Proton Wine 11 (GameNative) or a file")
+
+
 def patch_game_tabs():
     # game settings: the tabs in the middle (Win Components, Environment
     # Variables, ...) on a beige bar, same place, same names
@@ -9566,5 +9757,6 @@ if __name__ == "__main__":
     patch_vortek_half()
     patch_preloader()
     patch_game_tabs()
+    patch_proton()
     patch_box64()
     log("done - Windroid Gaming is ready to build")
