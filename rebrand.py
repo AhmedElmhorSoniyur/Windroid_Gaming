@@ -9565,6 +9565,12 @@ def patch_proton():
         ("        intent.setType(\"*/*\");\n        getActivity().startActivityFromFragment(this, intent, MainActivity.OPEN_FILE_REQUEST_CODE);\n    }\n",
          "        intent.setType(\"*/*\");\n        if (pick) getActivity().startActivityFromFragment(this, intent, MainActivity.OPEN_FILE_REQUEST_CODE);\n    }\n"),
     ])
+    # Winlator showed the Wine Version section (install / remove) only in its
+    # developer build: Windroid always shows it
+    edit(os.path.join(java, "SettingsFragment.java"), [
+        ("        if (MainActivity.DEBUG_MODE) {\n            view.findViewById(R.id.LLWineInstallation).setVisibility(View.VISIBLE);\n        }\n",
+         "        view.findViewById(R.id.LLWineInstallation).setVisibility(View.VISIBLE);   // Windroid: always (Proton Wine)\n"),
+    ])
     log("Settings > Install Wine: download Proton Wine 11 (GameNative) or a file")
 
 
