@@ -1,0 +1,105 @@
+# Windroid X: Winlator Ludashi's engine + Windroid's identity.
+# Every push (or "Run workflow") builds the APK; download it from the run's
+# "Artifacts" (Windroid-X-5.0-NN): the build number comes from rebrandx.py.
+name: Build Windroid X
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+env:
+  # the exact Ludashi version Windroid X is built on (5.0 branch, 13 Dec 2026)
+  LUDASHI_REPO: https://github.com/StevenMXZ/Winlator-Ludashi.git
+  LUDASHI_COMMIT: 88d076dbd3c8353d7282472670b3eef088b26368
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Get Windroid X files (rebrandx.py, logo, key)
+        uses: actions/checkout@v4
+
+      - name: Get Winlator Ludashi source
+        run: |
+          set -euo pipefail
+          git clone "$LUDASHI_REPO" base
+          cd base
+          git checkout "$LUDASHI_COMMIT"
+          git submodule update --init --recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Apply Windroid X changes
+        run: |
+          pip install --break-system-packages pillow
+          python3 rebrandx.py base
+
+      - name: Prepare native tools
+        working-directory: base
+        run: bash .github/scripts/prepare-native-tools.sh
+
+      - name: Bundle Khronos Vulkan validation layer
+        working-directory: base
+        run: |
+          set -euo pipefail
+          VVL_VERSION="1.4.357.0"
+          VVL_SHA256="daaeac9291167a2d5257a8a0f7c0a86e56d0821d0211af661710fe68c8040ffa"
+          VVL_ARCHIVE="$RUNNER_TEMP/android-binaries-$VVL_VERSION.tar.gz"
+          VVL_DIR="$RUNNER_TEMP/vulkan-validation-layers"
+          curl --retry 3 -fL "https://github.com/KhronosGroup/Vulkan-ValidationLayers/releases/download/vulkan-sdk-$VVL_VERSION/android-binaries-$VVL_VERSION.tar.gz" -o "$VVL_ARCHIVE"
+          echo "$VVL_SHA256  $VVL_ARCHIVE" | sha256sum -c -
+          mkdir -p "$VVL_DIR"
+          tar -xzf "$VVL_ARCHIVE" -C "$VVL_DIR"
+          LAYER="$(find "$VVL_DIR" -type f -path '*/arm64-v8a/libVkLayer_khronos_validation.so' -print -quit)"
+          test -n "$LAYER"
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp "$LAYER" app/src/main/jniLibs/arm64-v8a/libVkLayer_khronos_validation.so
+
+      - name: Install Rust Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Steam launcher (Ludashi's, unchanged)
+        working-directory: base
+        run: bash .github/scripts/prepare-steam-launcher.sh
+
+      - name: Gradle
+        working-directory: base
+        run: bash .github/scripts/prepare-gradle.sh
+
+      - name: Build the APK
+        working-directory: base
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          bash gradlew assembleRelease --no-daemon --max-workers=2
+          -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8"
+          -Pkotlin.compiler.execution.strategy=in-process
+          --no-configuration-cache --stacktrace
+
+      - name: Name the APK with its build number
+        id: name
+        run: |
+          BUILD="$(grep -oE '^WINDROID_X_BUILD = [0-9]+' rebrandx.py | grep -oE '[0-9]+$')"
+          NAME="Windroid-X-5.0-${BUILD:-0}"
+          mkdir -p out
+          cp base/app/build/outputs/apk/release/app-release.apk "out/$NAME.apk"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          ls -la out
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: out/*.apk
+          retention-days: 30
